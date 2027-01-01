@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: srtts-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /
+    autoDeploy: false
+    envVars:
+      - key: BOT_MODE
+        value: webhook
+      - key: BOT_TOKEN
+        sync: false
+      - key: WEBHOOK_URL
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: MAX_CHARS
+        value: "6000"
+      - key: CHUNK_CHARS
+        value: "450"
