@@ -68,5 +68,11 @@ missing = [m for m in ("requests", "pypdf", "docx") if not importlib.util.find_s
 print("[bootstrap] missing modules:", missing or "none")
 PY
 
+echo "[bootstrap] arch: $(uname -m), avx: $(grep -c ' avx ' /proc/cpuinfo 2>/dev/null)"
+"$BASE/bin/ptts" --version 2>&1 | head -5
+echo "[bootstrap] ptts exit: $?"
+command -v ffmpeg || echo "[bootstrap] no system ffmpeg"
+python3 -c "import imageio_ffmpeg; print('[bootstrap] imageio ffmpeg:', imageio_ffmpeg.get_ffmpeg_exe())" 2>&1 | tail -1
+
 echo "[bootstrap] starting"
 exec python3 "$BASE/bot.py"
