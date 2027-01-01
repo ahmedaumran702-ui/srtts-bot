@@ -18,6 +18,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
+def _load_secret_env():
+    """Render secret files land in /etc/secrets/<name>; load them as env vars."""
+    for path in ("/etc/secrets/nateq.env", "/etc/secrets/nateq"):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), value.strip())
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_load_secret_env()
+
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 BASE = os.environ.get("SRTTS_BASE", os.path.dirname(os.path.abspath(__file__)))
 PTTS = os.environ.get("PTTS_BIN", os.path.join(BASE, "bin", "ptts"))
@@ -34,7 +53,7 @@ MAX_CHARS = int(os.environ.get("MAX_CHARS", "6000"))
 CHUNK_CHARS = int(os.environ.get("CHUNK_CHARS", "450"))
 MAX_PARTS = int(os.environ.get("MAX_PARTS", "12"))
 DEV_NAME = os.environ.get("DEV_NAME", "أحمد وائل عمران 01")
-DEV_CONTACT = os.environ.get("DEV_CONTACT", "@DigitalSupportHub1")
+DEV_CONTACT = os.environ.get("DEV_CONTACT", "@AhmedWaelOmran01")
 
 VOICES = {
     "hasnaa": {"label": "حسناء", "voice": "ar/voices/hasnaa3.safetensors"},
@@ -236,6 +255,19 @@ def send_voice(chat_id, path, caption=None, duration=None, keyboard=None):
         if keyboard:
             params["reply_markup"] = json.dumps(keyboard, ensure_ascii=False)
         return api("sendVoice", files=files, http_timeout=180, **params)
+
+
+def send_audio(chat_id, path, title=None, caption=None, keyboard=None):
+    with open(path, "rb") as fh:
+        files = {"audio": (os.path.basename(path), fh, "audio/mpeg")}
+        params = {"chat_id": chat_id}
+        if title:
+            params["title"] = title[:64]
+        if caption:
+            params["caption"] = caption[:1000]
+        if keyboard:
+            params["reply_markup"] = json.dumps(keyboard, ensure_ascii=False)
+        return api("sendAudio", files=files, http_timeout=600, **params)
 
 
 def download_file(file_id, dest):
@@ -505,6 +537,26 @@ def synth(text, voice_key, lang, out_wav, speed="1"):
     return out_wav
 
 
+def concat_wavs(paths, out_wav):
+    listfile = out_wav + ".list.txt"
+    with open(listfile, "w", encoding="utf-8") as fh:
+        for path in paths:
+            fh.write("file '%s'\n" % path.replace("'", "'\\''"))
+    subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                    "-i", listfile, "-c", "copy", out_wav], check=True)
+    os.remove(listfile)
+    return out_wav
+
+
+def to_mp3(wav_path, mp3_path):
+    subprocess.run(
+        [FFMPEG, "-y", "-v", "error", "-i", wav_path, "-c:a", "libmp3lame",
+         "-b:a", "64k", "-ar", "44100", "-ac", "1", mp3_path],
+        check=True,
+    )
+    return mp3_path
+
+
 def to_ogg(wav_path, ogg_path):
     subprocess.run(
         [FFMPEG, "-y", "-v", "error", "-i", wav_path, "-c:a", "libopus", "-b:a", "32k",
@@ -517,7 +569,7 @@ def to_ogg(wav_path, ogg_path):
 # ---------------------------------------------------------------- handlers
 WELCOME = (
     "مرحبًا بك في *بوت تحويل النص إلى كلام*.\n\n"
-    "أرسل أي نص وسأحوّله إلى رسالة صوتية، أو أرسل ملفًا وسأقرؤه لك: "
+    "أرسل أي نص وسأحوّله إلى ملف صوتي واحد، أو أرسل ملفًا وسأقرؤه لك: "
     "PDF، أو Word (docx)، أو ملفًا نصيًا.\n\n"
     "الأصوات المتاحة: حسناء، مروان، مالك، ريان.\n"
     "يمكنك تغيير الصوت وسرعة القراءة من الأزرار في الأسفل."
@@ -525,10 +577,10 @@ WELCOME = (
 
 ABOUT = (
     "*بوت تحويل النص إلى كلام*\n\n"
-    "• أي نص إلى رسالة صوتية\n"
+    "• أي نص إلى ملف صوتي واحد\n"
     "• ملفات PDF ووورد والنصوص\n"
     "• أربعة أصوات عربية، وسرعة قراءة قابلة للتغيير\n"
-    "• النصوص الطويلة تُقسَّم إلى أجزاء، ويصلك كل جزء على حدة\n\n"
+    "• النص الطويل يصلك كاملًا في ملف صوتي واحد\n\n"
     "من تطوير: " + DEV_NAME
 )
 
@@ -578,39 +630,77 @@ def start_job(chat_id, text, voice, speed):
 def run_job(job):
     chat_id = job.chat_id
     total = len(job.chunks)
-    notice = send(chat_id, f"بجهّز الصوت بصوت {VOICES[job.voice]['label']}" + (f" ({total} أجزاء)" if total > 1 else "") + "…")
+    first = job.idx
+    notice = send(chat_id, f"جارٍ تجهيز الصوت بصوت {VOICES[job.voice]['label']}…")
     notice_id = (notice or {}).get("result", {}).get("message_id")
-    sent_any = False
+    parts = []
+    failed = None
     while job.idx < total:
         if job.cancelled:
             break
         chunk = job.chunks[job.idx]
         lang = "en" if not is_arabic(chunk) else "ar"
         base = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{job.idx}")
-        wav, ogg = base + ".wav", base + ".ogg"
+        wav = base + ".wav"
         try:
             synth(chunk, job.voice, lang, wav, job.speed)
-            to_ogg(wav, ogg)
-            caption = f"الجزء {job.idx + 1} من {total}" if total > 1 else None
-            send_voice(chat_id, ogg, caption=caption, keyboard=job_keyboard())
-            sent_any = True
+            parts.append(wav)
         except Exception as exc:  # noqa: BLE001
             log(traceback.format_exc())
-            send(chat_id, f"حدث خطأ في الجزء {job.idx + 1}: {exc}")
+            failed = exc
             break
-        finally:
-            for path in (wav, ogg):
-                if os.path.exists(path):
-                    os.remove(path)
         job.idx += 1
-        if job.idx < total and not job.cancelled:
-            set_prefs(chat_id, resume=job.idx)
+        set_prefs(chat_id, resume=job.idx)
+        if notice_id and total > 1:
+            edit(chat_id, notice_id, f"جارٍ تجهيز الصوت بصوت {VOICES[job.voice]['label']}… "
+                                     f"({job.idx} من {total})")
+
+    audio_path = None
+    if parts and not job.cancelled:
+        try:
+            joined = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-all.wav")
+            mp3 = joined[:-4] + ".mp3"
+            if len(parts) == 1:
+                os.replace(parts[0], joined)
+            else:
+                concat_wavs(parts, joined)
+            to_mp3(joined, mp3)
+            audio_path = mp3
+            for path in parts + [joined]:
+                if os.path.exists(path) and path != mp3:
+                    os.remove(path)
+        except Exception as exc:  # noqa: BLE001
+            log(traceback.format_exc())
+            failed = failed or exc
+
     if notice_id:
         api("deleteMessage", chat_id=chat_id, message_id=notice_id)
+
     if job.cancelled:
+        for path in parts:
+            if os.path.exists(path):
+                os.remove(path)
         send(chat_id, "تم إيقاف القراءة.", main_keyboard(chat_id, False))
-    elif sent_any and job.idx >= total and total > 1:
-        send(chat_id, "تم الانتهاء من الملف بالكامل.", main_keyboard(chat_id, False))
+        return
+
+    if audio_path:
+        size = os.path.getsize(audio_path)
+        caption = None
+        if first:
+            caption = f"تكملة من الجزء {first + 1} من {total}"
+        title = "ناطق — تحويل النص إلى كلام"
+        sent = send_audio(chat_id, audio_path, title=title, caption=caption, keyboard=job_keyboard())
+        if not sent.get("ok"):
+            send(chat_id, "تعذر إرسال الملف الصوتي. أعد المحاولة بعد قليل.")
+        if size >= 50 * 1024 * 1024:
+            send(chat_id, "الملف تجاوز حد تليجرام، لذلك أُرسل على أجزاء.")
+        os.remove(audio_path)
+        if not first:
+            set_prefs(chat_id, resume=0)
+    elif failed is not None:
+        send(chat_id, f"حدث خطأ أثناء تجهيز الصوت: {failed}")
+    else:
+        send(chat_id, "لم أستطع تجهيز الصوت. أعد المحاولة.")
 
 
 def resume_job(chat_id):
@@ -640,15 +730,16 @@ def repeat_last(chat_id):
     chunk = job.chunks[idx]
     lang = "en" if not is_arabic(chunk) else "ar"
     base = os.path.join(WORK, f"{chat_id}-rep-{int(time.time() * 1000)}")
-    wav, ogg = base + ".wav", base + ".ogg"
+    wav, mp3 = base + ".wav", base + ".mp3"
     try:
         synth(chunk, job.voice, lang, wav, job.speed)
-        to_ogg(wav, ogg)
-        send_voice(chat_id, ogg, caption=f"إعادة الجزء {idx + 1} من {len(job.chunks)}")
+        to_mp3(wav, mp3)
+        send_audio(chat_id, mp3, title="ناطق — إعادة",
+                   caption=f"إعادة الجزء {idx + 1} من {len(job.chunks)}")
     except Exception as exc:  # noqa: BLE001
         send(chat_id, f"تعذرت الإعادة: {exc}")
     finally:
-        for path in (wav, ogg):
+        for path in (wav, mp3):
             if os.path.exists(path):
                 os.remove(path)
 
