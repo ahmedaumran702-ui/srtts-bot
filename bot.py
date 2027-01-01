@@ -1737,6 +1737,29 @@ def handle_update(update):
                     if os.path.exists(tmp):
                         os.remove(tmp)
                 return
+            if text.startswith("/dtest") and owner:
+                url = (text[6:].strip()
+                       or "https://raw.githubusercontent.com/ahmedaumran702-ui/srtts-bot/main/test/sample-ar.pdf")
+                tmp = os.path.join(WORK, f"dt-{int(time.time()*1000)}.pdf")
+                try:
+                    rr = requests.get(url, timeout=60)
+                    with open(tmp, "wb") as fh:
+                        fh.write(rr.content)
+                    with open(tmp, "rb") as fh:
+                        up = api("sendDocument", files={"document": ("sample-ar.pdf", fh)},
+                                 chat_id=chat_id, caption="ملف اختبار")
+                    doc = (up.get("result") or {}).get("document")
+                    if not doc:
+                        send(chat_id, f"sendDocument فشل: {str(up)[:300]}")
+                        return
+                    send(chat_id, f"الملف: {doc.get('file_name')} | {doc.get('file_size')} بايت")
+                    handle_document(chat_id, doc, user)
+                except Exception as exc:  # noqa: BLE001
+                    send(chat_id, f"استثناء: {exc}")
+                finally:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                return
             if text.startswith("/ptest") and owner:
                 url = text[6:].strip() or "https://picsum.photos/seed/nateq/900/650"
                 tmp = os.path.join(WORK, f"ps-{int(time.time()*1000)}.jpg")
