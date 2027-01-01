@@ -14,6 +14,7 @@ import threading
 import time
 import traceback
 import unicodedata
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
@@ -636,7 +637,7 @@ class Job:
         self.started = time.time()
         self.ticker_stop = threading.Event()
         self.percent = 0
-        self.dir = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{id(self) % 10000}")
+        self.dir = os.path.join(WORK, f"{chat_id}-{uuid.uuid4().hex[:12]}")
         os.makedirs(self.dir, exist_ok=True)
 
 
