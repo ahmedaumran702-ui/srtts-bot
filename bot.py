@@ -1056,34 +1056,97 @@ def transcribe(path):
     return ""
 
 
-def describe_image(path, question="صف هذه الصورة بالعربية الفصحى بإيجاز."):
+_MODELS_CACHE = {"ids": [], "ts": 0.0}
+
+
+def groq_model_ids():
     key = os.environ.get("GROQ_API_KEY", "").strip()
     if not key:
-        return ""
+        return []
+    if _MODELS_CACHE["ids"] and time.time() - _MODELS_CACHE["ts"] < 600:
+        return _MODELS_CACHE["ids"]
     try:
+        r = requests.get("https://api.groq.com/openai/v1/models",
+                         headers={"Authorization": f"Bearer {key}"}, timeout=30)
+        if r.ok:
+            ids = [m.get("id", "") for m in r.json().get("data", [])]
+            _MODELS_CACHE.update({"ids": ids, "ts": time.time()})
+            return ids
+        log(f"models error {r.status_code}: {r.text[:200]}")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+    return []
+
+
+def vision_candidates():
+    env = os.environ.get("GROQ_VISION_MODEL", "").strip()
+    picked = []
+    for mid in groq_model_ids():
+        low = mid.lower()
+        if ("vision" in low or "llama-4" in low or "-vl" in low
+                or "scout" in low or "maverick" in low or "pixtral" in low):
+            picked.append(mid)
+    out = []
+    for mid in ([env] if env else []) + picked:
+        if mid and mid not in out:
+            out.append(mid)
+    return out
+
+
+def describe_image(path, question="صف هذه الصورة بالعربية الفصحى بإيجاز."):
+    """Return (text, model_used, error_text)."""
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not key:
+        return "", "", "لا يوجد مفتاح Groq"
+    try:
+        size = os.path.getsize(path)
+        if size > 3500000:
+            return "", "", f"حجم الصورة كبير: {size} بايت"
         import base64
         with open(path, "rb") as fh:
             b64 = base64.b64encode(fh.read()).decode()
-        r = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}"},
-            json={
-                "model": os.environ.get("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
-                "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": question},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                ]}],
-                "max_tokens": 500,
-            },
-            timeout=120,
-        )
-        data = r.json()
-        if "choices" in data:
-            return data["choices"][0]["message"]["content"].strip()
-        log(f"vision error: {str(data)[:300]}")
+        cands = vision_candidates()
+        if not cands:
+            return "", "", "لا يوجد موديل صور في قائمة المفتاح"
+        last = ""
+        for model in cands:
+            try:
+                r = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": [
+                            {"type": "text", "text": question},
+                            {"type": "image_url",
+                             "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        ]}],
+                        "max_tokens": 500,
+                    },
+                    timeout=120,
+                )
+            except Exception:  # noqa: BLE001
+                last = f"{model}: {traceback.format_exc()[-160:]}"
+                log(f"vision exception: {last}")
+                continue
+            if r.ok:
+                try:
+                    txt = (r.json()["choices"][0]["message"]["content"] or "").strip()
+                except Exception:  # noqa: BLE001
+                    txt = ""
+                if txt:
+                    log(f"vision ok: {model}")
+                    return txt, model, ""
+                last = f"{model}: رد فارغ"
+            else:
+                last = f"{model}: {r.status_code} {r.text[:180]}"
+                log(f"vision fail: {last}")
+                if r.status_code in (401, 403):
+                    break
+        return "", "", last
     except Exception:  # noqa: BLE001
         log(traceback.format_exc())
-    return ""
+        return "", "", traceback.format_exc()[-200:]
 
 
 EXT_BY_LANG = {"python": "py", "py": "py", "javascript": "js", "js": "js", "json": "json",
@@ -1519,7 +1582,7 @@ def handle_update(update):
                 local = os.path.join(WORK, f"img-{chat_id}-{int(time.time() * 1000)}.jpg")
                 try:
                     if download_file(photo["file_id"], local):
-                        desc = describe_image(local)
+                        desc, used, verr = describe_image(local)
                         if desc:
                             send(chat_id, desc)
                             set_prefs(chat_id, last_text=desc, resume=0)
@@ -1527,6 +1590,8 @@ def handle_update(update):
                                       get_prefs(chat_id)["speed"], msg.get("message_id"))
                         else:
                             send(chat_id, "تعذر وصف الصورة الآن.")
+                            if owner:
+                                send(chat_id, f"سبب: {verr[:400]}")
                 except Exception:  # noqa: BLE001
                     log(traceback.format_exc())
                 finally:
@@ -1551,6 +1616,35 @@ def handle_update(update):
                     send(chat_id, f"فشل الاختبار: {exc}")
                 return
 
+            if text.startswith("/vtest") and owner:
+                url = text[6:].strip()
+                if not url:
+                    send(chat_id, "أرسل رابط صورة بعد الأمر.")
+                    return
+                tmp = os.path.join(WORK, f"vt-{int(time.time()*1000)}.jpg")
+                try:
+                    rr = requests.get(url, timeout=60)
+                    open(tmp, "wb").write(rr.content)
+                    send(chat_id, f"حجم الصورة: {len(rr.content)} بايت")
+                    desc, used, verr = describe_image(tmp)
+                    if desc:
+                        send(chat_id, f"الموديل: {used}\n{desc[:800]}")
+                    else:
+                        send(chat_id, f"فشل. آخر خطأ: {verr[:600]}")
+                except Exception as exc:  # noqa: BLE001
+                    send(chat_id, f"استثناء: {exc}")
+                finally:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                return
+            if text.startswith("/vmodels") and owner:
+                ids = groq_model_ids()
+                vis = vision_candidates()
+                body = (f"عدد الموديلات: {len(ids)}\n"
+                        + "\n".join(ids[:80])
+                        + "\n\nمرشحة للصور: " + (", ".join(vis) if vis else "لا شيء"))
+                send(chat_id, body[:3500])
+                return
             if text.startswith("/id"):
                 send(chat_id, f"معرّفك: {user.get('id')}\nاسم المستخدم: @{user.get('username','')}")
                 return
