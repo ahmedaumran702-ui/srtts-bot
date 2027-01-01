@@ -846,26 +846,27 @@ def stop_job(chat_id):
 
 
 AI_SYSTEM = (
-    "أنت مساعد برمجة للمكفوفين. أجب بالعربية الفصحى في أقل من 600 حرف، "
-    "بخطوات عملية وكود قصير عند الحاجة، بلا رموز تعبيرية."
+    "أنت مساعد ذكي عام. أجب بالعربية الفصحى بإيجاز وبخطوات عملية، "
+    "وبكود عند الحاجة، بلا رموز تعبيرية. إن طلب المستخدم ملفات أو كودًا فاكتبه "
+    "داخل كتلة كود محددة بثلاث علامات مائلة عكسية مع اسم اللغة."
 )
 
 
 AI_MODELS = {
-    "groq": {"label": "Groq (سريع، بمفتاح)", "kind": "groq"},
-    "pollinations": {"label": "GPT عبر Pollinations", "kind": "openai",
+    "groq": {"label": "Atlas", "kind": "groq"},
+    "pollinations": {"label": "Nova", "kind": "openai",
                      "url": "https://text.pollinations.ai/openai", "model": "openai"},
-    "gpt4omini": {"label": "GPT-4o mini", "kind": "openai",
+    "gpt4omini": {"label": "Orion", "kind": "openai",
                   "url": "https://viscodev.x10.mx/gpt-4o-mini/api.php", "model": "gpt-4o-mini"},
-    "gpt35": {"label": "GPT-3.5 Turbo", "kind": "openai",
+    "gpt35": {"label": "Vertex", "kind": "openai",
               "url": "https://viscodev.x10.mx/GPT-3.5/api.php", "model": "GPT-3.5"},
-    "gemini": {"label": "Gemini Flash", "kind": "openai",
+    "gemini": {"label": "Pulse", "kind": "openai",
                "url": "https://bokachda.duckdns.org/ask-ai", "model": "gemini_3_7"},
-    "qwen": {"label": "Qwen3 32B", "kind": "openai",
+    "qwen": {"label": "Prism", "kind": "openai",
              "url": "https://nexus-gateway.schoolofmindlight.workers.dev/chat", "model": "qwen/qwen3-32b"},
-    "deepseek": {"label": "DeepSeek V3", "kind": "openai",
+    "deepseek": {"label": "Apex", "kind": "openai",
                  "url": "https://nexus-gateway.schoolofmindlight.workers.dev/chat", "model": "deepseek/deepseek-chat"},
-    "gpt5mini": {"label": "GPT-5 mini", "kind": "openai",
+    "gpt5mini": {"label": "Falcon", "kind": "openai",
                  "url": "https://nexus-gateway.schoolofmindlight.workers.dev/chat", "model": "openai/gpt-5-mini"},
 }
 
@@ -1040,6 +1041,57 @@ def describe_image(path, question="صف هذه الصورة بالعربية ا�
     return ""
 
 
+EXT_BY_LANG = {"python": "py", "py": "py", "javascript": "js", "js": "js", "json": "json",
+               "html": "html", "css": "css", "bash": "sh", "sh": "sh", "sql": "sql",
+               "php": "php", "java": "java", "kotlin": "kt", "text": "txt", "": "txt"}
+
+
+def send_code_files(chat_id, answer):
+    import re as _re
+    import zipfile
+    blocks = _re.findall(r"```([A-Za-z0-9_+-]*)\s*\n(.*?)```", answer, _re.S)
+    if not blocks:
+        return
+    folder = os.path.join(WORK, f"files-{chat_id}-{int(time.time() * 1000)}")
+    os.makedirs(folder, exist_ok=True)
+    paths = []
+    try:
+        for i, (lang, code) in enumerate(blocks, 1):
+            ext = EXT_BY_LANG.get(lang.lower(), "txt")
+            path = os.path.join(folder, f"file{i}.{ext}")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(code.rstrip() + "\n")
+            paths.append(path)
+        if len(paths) == 1:
+            send_document(chat_id, paths[0])
+        else:
+            zip_path = os.path.join(WORK, f"files-{chat_id}-{int(time.time() * 1000)}.zip")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for path in paths:
+                    zf.write(path, os.path.basename(path))
+            send_document(chat_id, zip_path)
+            os.remove(zip_path)
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+    finally:
+        for path in paths:
+            if os.path.exists(path):
+                os.remove(path)
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
+def send_document(chat_id, path):
+    try:
+        with open(path, "rb") as fh:
+            files = {"document": (os.path.basename(path), fh)}
+            api("sendDocument", files=files, http_timeout=300, chat_id=chat_id)
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+
+
 def handle_text(chat_id, text, message_id=None):
     prefs = get_prefs(chat_id)
     text = clean_text(text)
@@ -1057,8 +1109,7 @@ def handle_text(chat_id, text, message_id=None):
             send(chat_id, "تعذر الوصول إلى خدمة الذكاء الاصطناعي الآن. أعد المحاولة بعد قليل.")
             return
         send(chat_id, answer)
-        set_prefs(chat_id, last_text=answer, resume=0)
-        start_job(chat_id, answer, prefs["voice"], prefs["speed"], message_id)
+        send_code_files(chat_id, answer)
         return
     set_prefs(chat_id, last_text=text, resume=0)
     start_job(chat_id, text, prefs["voice"], prefs["speed"])
@@ -1168,7 +1219,7 @@ def handle_callback(cq):
             return
         if act == "ai":
             set_prefs(chat_id, ai_mode=True)
-            send(chat_id, "اكتب سؤالك في البرمجة وسأجيبك نصًا فورًا ثم صوتًا.")
+            send(chat_id, "اكتب سؤالك، أي سؤال، وسأجيبك كتابةً.")
             return
         return
 
@@ -1374,6 +1425,23 @@ def handle_update(update):
                 finally:
                     if os.path.exists(local):
                         os.remove(local)
+                return
+
+            if text.startswith("/yt") and owner:
+                url = text[3:].strip()
+                if not url:
+                    send(chat_id, "أرسل الرابط بعد الأمر.")
+                    return
+                send(chat_id, "جارٍ الاختبار…")
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "yt_dlp", "--no-warnings", "--simulate",
+                         "--print", "%(title)s | %(duration)s", url],
+                        capture_output=True, text=True, timeout=120)
+                    out = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+                    send(chat_id, f"النتيجة ({proc.returncode}): {out[:800]}")
+                except Exception as exc:  # noqa: BLE001
+                    send(chat_id, f"فشل الاختبار: {exc}")
                 return
 
             if text.startswith("/id"):
