@@ -50,7 +50,7 @@ SECRET = os.environ.get("WEBHOOK_SECRET", "srtts").strip() or "srtts"
 OWNER_ID = os.environ.get("OWNER_ID", "").strip()
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "").strip().lstrip("@")
 MAX_CHARS = int(os.environ.get("MAX_CHARS", "6000"))
-CHUNK_CHARS = max(900, int(os.environ.get("CHUNK_CHARS", "1200")))
+CHUNK_CHARS = int(os.environ.get("CHUNK_CHARS", "380"))
 MAX_PARTS = int(os.environ.get("MAX_PARTS", "20"))
 DEV_NAME = os.environ.get("DEV_NAME", "أحمد وائل عمران 01")
 DEV_CONTACT = os.environ.get("DEV_CONTACT", "@AhmedWaelOmran01")
@@ -538,13 +538,23 @@ def synth(text, voice_key, lang, out_wav, speed="1"):
 
 
 def concat_wavs(paths, out_wav):
-    listfile = out_wav + ".list.txt"
-    with open(listfile, "w", encoding="utf-8") as fh:
-        for path in paths:
-            fh.write("file '%s'\n" % path.replace("'", "'\\''"))
-    subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "concat", "-safe", "0",
-                    "-i", listfile, "-c", "copy", out_wav], check=True)
-    os.remove(listfile)
+    import wave
+
+    params = None
+    frames = []
+    for path in paths:
+        with wave.open(path, "rb") as fh:
+            if params is None:
+                params = fh.getparams()
+            frames.append(fh.readframes(fh.getnframes()))
+    if params is None:
+        raise RuntimeError("لا توجد أجزاء صوتية")
+    with wave.open(out_wav, "wb") as out:
+        out.setparams(params)
+        for block in frames:
+            out.writeframes(block)
+    total = sum(len(b) for b in frames)
+    log(f"concatenated {len(frames)} parts, {total} bytes of PCM")
     return out_wav
 
 
@@ -647,6 +657,9 @@ def run_job(job):
     total = max(1, len(job.chunks))
     first = job.idx
     voice_label = VOICES[job.voice]["label"]
+    log(f"job start: {len(job.text)} chars, {total} chunks, voice={job.voice}")
+    for i, ch in enumerate(job.chunks):
+        log(f"chunk {i + 1}/{total}: {len(ch)} chars, first10={ch[:10]!r}, last10={ch[-10:]!r}")
     notice = send(chat_id, f"تم استلام النص. جارٍ التحويل إلى صوت {voice_label}…")
     notice_id = (notice or {}).get("result", {}).get("message_id")
     threading.Thread(target=_run_ticker, args=(job, chat_id, notice_id, voice_label), daemon=True).start()
