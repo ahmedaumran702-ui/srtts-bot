@@ -310,7 +310,8 @@ def main_keyboard(chat_id, owner=False):
          {"text": "إرسال ملف للقراءة", "callback_data": "m:file"}],
         [{"text": f"الصوت: {VOICES[prefs['voice']]['label']}", "callback_data": "m:voices"},
          {"text": f"السرعة: {SPEEDS[prefs['speed']]}", "callback_data": "m:speed"}],
-        [{"text": "اسأل الذكاء الاصطناعي", "callback_data": "m:ai"}],
+        [{"text": "اسأل الذكاء الاصطناعي", "callback_data": "m:ai"},
+         {"text": "النموذج", "callback_data": "m:models"}],
         [{"text": "متابعة من حيث توقفت", "callback_data": "m:resume"},
          {"text": "إيقاف القراءة", "callback_data": "m:stop"}],
         [{"text": "التواصل مع المطور", "callback_data": "m:dev"},
@@ -850,6 +851,51 @@ AI_SYSTEM = (
 )
 
 
+AI_MODELS = {
+    "groq": {"label": "Groq (سريع، بمفتاح)", "kind": "groq"},
+    "pollinations": {"label": "GPT عبر Pollinations", "kind": "openai",
+                     "url": "https://text.pollinations.ai/openai", "model": "openai"},
+    "gpt4omini": {"label": "GPT-4o mini", "kind": "openai",
+                  "url": "https://viscodev.x10.mx/gpt-4o-mini/api.php", "model": "gpt-4o-mini"},
+    "gpt35": {"label": "GPT-3.5 Turbo", "kind": "openai",
+              "url": "https://viscodev.x10.mx/GPT-3.5/api.php", "model": "GPT-3.5"},
+    "gemini": {"label": "Gemini Flash", "kind": "openai",
+               "url": "https://bokachda.duckdns.org/ask-ai", "model": "gemini_3_7"},
+    "qwen": {"label": "Qwen3 32B", "kind": "openai",
+             "url": "https://nexus-gateway.schoolofmindlight.workers.dev/chat", "model": "qwen/qwen3-32b"},
+    "deepseek": {"label": "DeepSeek V3", "kind": "openai",
+                 "url": "https://nexus-gateway.schoolofmindlight.workers.dev/chat", "model": "deepseek/deepseek-chat"},
+    "gpt5mini": {"label": "GPT-5 mini", "kind": "openai",
+                 "url": "https://nexus-gateway.schoolofmindlight.workers.dev/chat", "model": "openai/gpt-5-mini"},
+}
+
+
+def model_keyboard(chat_id):
+    prefs = get_prefs(chat_id)
+    current = prefs.get("ai_model", "groq")
+    rows = []
+    for key, info in AI_MODELS.items():
+        mark = "• " if key == current else ""
+        rows.append([{"text": f"{mark}{info['label']}", "callback_data": f"m:setmodel:{key}"}])
+    return {"inline_keyboard": rows}
+
+
+def ask_openai_compatible(url, model, question):
+    r = requests.post(url, json={
+        "model": model,
+        "messages": [{"role": "system", "content": AI_SYSTEM},
+                     {"role": "user", "content": question}],
+        "max_tokens": 700,
+    }, timeout=90)
+    data = r.json()
+    if "choices" in data:
+        return (data["choices"][0].get("message", {}).get("content") or "").strip()
+    if isinstance(data, dict) and data.get("response"):
+        return str(data["response"]).strip()
+    log(f"provider {url} -> {str(data)[:200]}")
+    return ""
+
+
 GROQ_FALLBACKS = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile",
                   "openai/gpt-oss-20b", "qwen/qwen3-32b", "gemma2-9b-it"]
 
@@ -867,7 +913,19 @@ def groq_models(key):
     return []
 
 
-def ask_ai(question):
+def ask_ai(question, chat_id=None):
+    prefs = get_prefs(chat_id) if chat_id else {}
+    chosen = prefs.get("ai_model", "groq")
+    info = AI_MODELS.get(chosen)
+    if info and info["kind"] == "openai":
+        try:
+            answer = ask_openai_compatible(info["url"], info["model"], question)
+            if answer:
+                log(f"ai answered via {chosen}")
+                return answer
+        except Exception:  # noqa: BLE001
+            log(traceback.format_exc())
+        log(f"{chosen} failed, falling back to groq")
     key = os.environ.get("GROQ_API_KEY", "").strip()
     if key:
         models = [os.environ.get("GROQ_MODEL", "").strip()] if os.environ.get("GROQ_MODEL") else []
@@ -994,7 +1052,7 @@ def handle_text(chat_id, text, message_id=None):
     if prefs.get("ai_mode"):
         set_prefs(chat_id, ai_mode=False)
         send(chat_id, "جارٍ التفكير…")
-        answer = ask_ai(text)
+        answer = ask_ai(text, chat_id)
         if not answer:
             send(chat_id, "تعذر الوصول إلى خدمة الذكاء الاصطناعي الآن. أعد المحاولة بعد قليل.")
             return
@@ -1098,6 +1156,15 @@ def handle_callback(cq):
             return
         if act == "about":
             send(chat_id, ABOUT, markdown=True)
+            return
+        if act == "models":
+            send(chat_id, "اختر نموذج الذكاء الاصطناعي:", model_keyboard(chat_id))
+            return
+        if act.startswith("setmodel:"):
+            key = act.split(":", 1)[1]
+            if key in AI_MODELS:
+                set_prefs(chat_id, ai_model=key)
+                send(chat_id, f"تم اختيار النموذج: {AI_MODELS[key]['label']}.", main_keyboard(chat_id, owner))
             return
         if act == "ai":
             set_prefs(chat_id, ai_mode=True)
