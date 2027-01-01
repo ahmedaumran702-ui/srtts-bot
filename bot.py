@@ -1040,27 +1040,47 @@ def ask_ai(question, chat_id=None):
     return ""
 
 
+_ASR_ERR = {"msg": ""}
+
+
 def transcribe(path):
+    """Return the transcript, or "" and leave the reason in _ASR_ERR."""
     key = os.environ.get("GROQ_API_KEY", "").strip()
     if not key:
+        _ASR_ERR["msg"] = "لا يوجد مفتاح Groq"
         return ""
-    try:
-        with open(path, "rb") as fh:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {key}"},
-                files={"file": (os.path.basename(path), fh)},
-                data={"model": os.environ.get("GROQ_ASR_MODEL", "whisper-large-v3-turbo"),
-                      "language": "ar"},
-                timeout=180,
-            )
-        if r.ok:
-            text = (r.json().get("text") or "").strip()
-            log(f"asr ok: {len(text)} chars")
-            return text
-        log(f"asr error {r.status_code}: {r.text[:200]}")
-    except Exception:  # noqa: BLE001
-        log(traceback.format_exc())
+    ext = os.path.splitext(path)[1].lower()
+    mime = {".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg",
+            ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav",
+            ".mp4": "video/mp4", ".webm": "audio/webm"}.get(ext, "audio/ogg")
+    models = [os.environ.get("GROQ_ASR_MODEL", "").strip(), "whisper-large-v3-turbo",
+              "whisper-large-v3"]
+    seen = []
+    for model in models:
+        if not model or model in seen:
+            continue
+        seen.append(model)
+        try:
+            with open(path, "rb") as fh:
+                r = requests.post(
+                    "https://api.groq.com/openai/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    files={"file": (os.path.basename(path), fh, mime)},
+                    data={"model": model, "language": "ar", "response_format": "json"},
+                    timeout=180,
+                )
+            if r.ok:
+                text = (r.json().get("text") or "").strip()
+                log(f"asr ok ({model}): {len(text)} chars")
+                _ASR_ERR["msg"] = ""
+                return text
+            _ASR_ERR["msg"] = f"{model}: {r.status_code} {r.text[:220]}"
+            log(f"asr error {model} {r.status_code}: {r.text[:220]}")
+            if r.status_code in (401, 403):
+                break
+        except Exception:  # noqa: BLE001
+            _ASR_ERR["msg"] = f"{model}: {traceback.format_exc()[-180:]}"
+            log(traceback.format_exc())
     return ""
 
 
@@ -1686,6 +1706,8 @@ def handle_update(update):
                             handle_text(chat_id, heard, msg.get("message_id"))
                         else:
                             send(chat_id, "لم أستطع تفريغ الرسالة الصوتية. أرسلها نصًا أو أعد المحاولة.")
+                            if owner:
+                                send(chat_id, f"سبب: {_ASR_ERR['msg'][:400]}")
                 except Exception:  # noqa: BLE001
                     log(traceback.format_exc())
                     send(chat_id, "تعذر التعامل مع الرسالة الصوتية.")
