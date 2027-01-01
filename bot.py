@@ -1419,6 +1419,37 @@ def handle_text(chat_id, text, message_id=None):
     start_job(chat_id, text, prefs["voice"], prefs["speed"])
 
 
+def handle_voice(chat_id, media, user, owner, message_id=None):
+    """One place for every incoming voice note, audio file or video note."""
+    react(chat_id, message_id, "\u23f3")
+    local = os.path.join(WORK, f"voice-{chat_id}-{int(time.time() * 1000)}.ogg")
+    try:
+        if not download_file(media["file_id"], local):
+            send(chat_id, "تعذر تنزيل الرسالة الصوتية. أعد إرسالها.")
+            return
+        heard = transcribe(local)
+        if heard:
+            send(chat_id, f"سمعت: {heard[:300]}")
+            handle_text(chat_id, heard, message_id)
+            return
+        if _ASR_ERR.get("daily"):
+            send(chat_id, "وصل البوت إلى حد التفريغ اليومي، مئة رسالة صوتية في اليوم. "
+                          "يعود التفريغ بعد منتصف الليل بتوقيت غرينتش، أي الثانية صباحًا بتوقيتك. "
+                          "ويمكنك الآن إرسال ما تريد كتابةً، وسأقرؤه لك بصوتي كالمعتاد.")
+            if owner:
+                send(chat_id, f"سبب: {_ASR_ERR['msg'][:300]}")
+            return
+        send(chat_id, "لم أستطع تفريغ الرسالة الصوتية. أرسلها نصًا أو أعد المحاولة.")
+        if owner:
+            send(chat_id, f"سبب: {_ASR_ERR['msg'][:400]}")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+        send(chat_id, "تعذر التعامل مع الرسالة الصوتية.")
+    finally:
+        if os.path.exists(local):
+            os.remove(local)
+
+
 def handle_document(chat_id, doc, user):
     name = doc.get("file_name") or "file"
     if (doc.get("file_size") or 0) > 20 * 1024 * 1024:
@@ -1729,30 +1760,7 @@ def handle_update(update):
                 media = msg.get("voice") or msg.get("audio") or msg.get("video_note")
                 if not gate(chat_id, user):
                     return
-                react(chat_id, msg.get("message_id"), "\u23f3")
-                local = os.path.join(WORK, f"voice-{chat_id}-{int(time.time() * 1000)}.ogg")
-                try:
-                    if download_file(media["file_id"], local):
-                        heard = transcribe(local)
-                        if heard:
-                            send(chat_id, f"سمعت: {heard[:300]}")
-                            handle_text(chat_id, heard, msg.get("message_id"))
-                        elif _ASR_ERR.get("daily"):
-                            send(chat_id, "وصل البوت إلى حد التفريغ اليومي، مئة رسالة صوتية في اليوم. "
-                                          "يعود التفريغ بعد منتصف الليل بتوقيت غرينتش، أي الثانية صباحًا بتوقيتك. "
-                                          "ويمكنك الآن إرسال ما تريد كتابةً، وسأقرؤه لك بصوتي كالمعتاد.")
-                            if owner:
-                                send(chat_id, f"سبب: {_ASR_ERR['msg'][:300]}")
-                        else:
-                            send(chat_id, "لم أستطع تفريغ الرسالة الصوتية. أرسلها نصًا أو أعد المحاولة.")
-                            if owner:
-                                send(chat_id, f"سبب: {_ASR_ERR['msg'][:400]}")
-                except Exception:  # noqa: BLE001
-                    log(traceback.format_exc())
-                    send(chat_id, "تعذر التعامل مع الرسالة الصوتية.")
-                finally:
-                    if os.path.exists(local):
-                        os.remove(local)
+                handle_voice(chat_id, media, user, owner, msg.get("message_id"))
                 return
 
             if "photo" in msg:
@@ -1838,16 +1846,8 @@ def handle_update(update):
                     if not voice:
                         send(chat_id, f"sendVoice فشل: {str(up)[:300]}")
                         return
-                    got = download_file(voice["file_id"], local)
-                    size = os.path.getsize(local) if got and os.path.exists(local) else 0
-                    send(chat_id, f"تنزيل الرسالة الصوتية: {'نجح' if got else 'فشل'} | {size} بايت")
-                    if not got:
-                        return
-                    heard = transcribe(local)
-                    if heard:
-                        send(chat_id, f"التفريغ نجح: {heard[:300]}")
-                    else:
-                        send(chat_id, f"التفريغ فشل: {_ASR_ERR['msg'][:400]}")
+                    send(chat_id, "أمرر الرسالة الصوتية على نفس مسار المستخدم الآن.")
+                    handle_voice(chat_id, voice, user, True, None)
                 except Exception as exc:  # noqa: BLE001
                     send(chat_id, f"استثناء: {exc}")
                 finally:
