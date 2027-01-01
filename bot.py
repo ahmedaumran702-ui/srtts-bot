@@ -1,55 +1,56 @@
 #!/usr/bin/env python3
 """SRTTS Telegram bot - text and documents to voice, four voices.
 
-Runs either as a long-polling worker (BOT_MODE=polling) or behind a webhook
-(BOT_MODE=webhook with WEBHOOK_URL and PORT). Uses the ptts CLI for synthesis.
+Runs as a long-polling worker (BOT_MODE=polling, the default) or behind a
+webhook (BOT_MODE=webhook with WEBHOOK_URL and PORT).
 """
 
-import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
 import unicodedata
-import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-BASE = os.environ.get("SRTTS_BASE", "/app")
-PTTS = os.path.join(BASE, "bin", "ptts")
+BASE = os.environ.get("SRTTS_BASE", os.path.dirname(os.path.abspath(__file__)))
+PTTS = os.environ.get("PTTS_BIN", os.path.join(BASE, "bin", "ptts"))
 MODELS = os.path.join(BASE, "models")
 WORK = os.environ.get("WORK_DIR", "/tmp/srtts-work")
+STATE_FILE = os.path.join(BASE, "state.json")
 BOT_MODE = os.environ.get("BOT_MODE", "polling").lower()
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 SECRET = os.environ.get("WEBHOOK_SECRET", "srtts").strip() or "srtts"
-
+OWNER_ID = os.environ.get("OWNER_ID", "").strip()
+OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "").strip().lstrip("@")
 MAX_CHARS = int(os.environ.get("MAX_CHARS", "6000"))
 CHUNK_CHARS = int(os.environ.get("CHUNK_CHARS", "450"))
 MAX_PARTS = int(os.environ.get("MAX_PARTS", "12"))
+DEV_NAME = os.environ.get("DEV_NAME", "أحمد وائل عمران 01")
+DEV_CONTACT = os.environ.get("DEV_CONTACT", "@DigitalSupportHub1")
 
 VOICES = {
-    "hasnaa": {"label": "حسناء", "voice": "ar/voices/hasnaa3.safetensors", "lang": "ar"},
-    "marwan": {"label": "مروان", "voice": "ar/voices/marwan.safetensors", "lang": "ar"},
-    "ahmed": {"label": "أحمد", "voice": "ar/voices/ahmed.safetensors", "lang": "ar"},
-    "ryan": {"label": "ريان", "voice": "en/voices/ryan.safetensors", "lang": "ar"},
+    "hasnaa": {"label": "حسناء", "voice": "ar/voices/hasnaa3.safetensors"},
+    "marwan": {"label": "مروان", "voice": "ar/voices/marwan.safetensors"},
+    "ahmed": {"label": "أحمد", "voice": "ar/voices/ahmed.safetensors"},
+    "ryan": {"label": "ريان", "voice": "en/voices/ryan.safetensors"},
 }
 SPEEDS = {"0.75": "٠٫٧٥×", "1": "١×", "1.25": "١٫٢٥×", "1.5": "١٫٥×"}
-
 DEFAULT_STATE = {"voice": "hasnaa", "speed": "1", "caption": True}
+
+STATE_PREFIX = "SRTTS-STATE:"
 
 _state = {}
 _state_lock = threading.Lock()
 _synth_lock = threading.Lock()
+_store_lock = threading.Lock()
 
 os.makedirs(WORK, exist_ok=True)
 
@@ -58,17 +59,118 @@ def log(msg):
     print(f"[srtts] {msg}", flush=True)
 
 
-# ---------------------------------------------------------------- state
-def get_state(chat_id):
-    with _state_lock:
-        st = _state.setdefault(chat_id, dict(DEFAULT_STATE))
-        return dict(st)
+# ---------------------------------------------------------------- persistence
+def _ffmpeg():
+    p = os.environ.get("FFMPEG_BIN")
+    if p and os.path.exists(p):
+        return p
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return "ffmpeg"
 
 
-def set_state(chat_id, **kw):
+FFMPEG = _ffmpeg()
+
+
+def default_store():
+    return {
+        "channels": [],      # forced subscription: [{"id": -100..., "title": "..."}]
+        "banned": [],
+        "users": {},
+        "chats": {},
+    }
+
+
+def load_state():
+    """State lives in a pinned message in the owner's chat, mirrored to disk."""
+    global _state
+    store = default_store()
+    if OWNER_ID:
+        try:
+            data = api("getChat", chat_id=OWNER_ID)
+            pinned = (data.get("result") or {}).get("pinned_message") or {}
+            text = pinned.get("text") or ""
+            if text.startswith(STATE_PREFIX):
+                store.update(json.loads(text[len(STATE_PREFIX):]))
+                log("state loaded from pinned message")
+        except Exception as exc:  # noqa: BLE001
+            log(f"pinned state unavailable: {exc}")
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as fh:
+                disk = json.load(fh)
+            for key, value in disk.items():
+                store.setdefault(key, value)
+                if not store[key]:
+                    store[key] = value
+        except Exception as exc:  # noqa: BLE001
+            log(f"state file unreadable: {exc}")
     with _state_lock:
-        st = _state.setdefault(chat_id, dict(DEFAULT_STATE))
-        st.update(kw)
+        _state = store
+
+
+def save_state():
+    with _store_lock:
+        with _state_lock:
+            payload = json.dumps(_state, ensure_ascii=False)
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+        except Exception as exc:  # noqa: BLE001
+            log(f"state file write failed: {exc}")
+        if not OWNER_ID:
+            return
+        text = STATE_PREFIX + payload
+        if len(text) > 3900:
+            text = STATE_PREFIX + json.dumps(
+                {"channels": _state.get("channels", []), "banned": _state.get("banned", []),
+                 "users": {}, "chats": _state.get("chats", {})}, ensure_ascii=False)
+        try:
+            data = api("getChat", chat_id=OWNER_ID)
+            pinned = (data.get("result") or {}).get("pinned_message") or {}
+            if pinned and (pinned.get("text") or "").startswith(STATE_PREFIX):
+                api("editMessageText", chat_id=OWNER_ID, message_id=pinned["message_id"], text=text)
+            else:
+                sent = api("sendMessage", chat_id=OWNER_ID, text=text, disable_notification=True)
+                mid = (sent.get("result") or {}).get("message_id")
+                if mid:
+                    api("pinChatMessage", chat_id=OWNER_ID, message_id=mid, disable_notification=True)
+        except Exception as exc:  # noqa: BLE001
+            log(f"pinned state save failed: {exc}")
+
+
+def get_prefs(chat_id):
+    with _state_lock:
+        prefs = dict(_state.setdefault("chats", {}).get(str(chat_id), DEFAULT_STATE))
+        return prefs
+
+
+def set_prefs(chat_id, **kw):
+    with _state_lock:
+        chats = _state.setdefault("chats", {})
+        prefs = dict(DEFAULT_STATE)
+        prefs.update(chats.get(str(chat_id), {}))
+        prefs.update(kw)
+        chats[str(chat_id)] = prefs
+    threading.Thread(target=save_state, daemon=True).start()
+
+
+def note_user(user):
+    if not user:
+        return
+    uid = str(user.get("id"))
+    with _state_lock:
+        users = _state.setdefault("users", {})
+        entry = users.get(uid, {})
+        entry.update({
+            "name": " ".join(filter(None, [user.get("first_name"), user.get("last_name")])),
+            "username": user.get("username", ""),
+            "last": int(time.time()),
+        })
+        users[uid] = entry
 
 
 # ---------------------------------------------------------------- telegram
@@ -90,8 +192,8 @@ def api(method, files=None, timeout=60, **params):
     return {"ok": False}
 
 
-def send(chat_id, text, keyboard=None, markdown=True):
-    params = {"chat_id": chat_id, "text": text}
+def send(chat_id, text, keyboard=None, markdown=False):
+    params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
     if markdown:
         params["parse_mode"] = "Markdown"
     if keyboard:
@@ -117,15 +219,6 @@ def send_voice(chat_id, path, caption=None, duration=None):
         return api("sendVoice", files=files, timeout=180, **params)
 
 
-def send_document(chat_id, path, caption=None):
-    with open(path, "rb") as fh:
-        files = {"document": (os.path.basename(path), fh, "audio/ogg")}
-        params = {"chat_id": chat_id}
-        if caption:
-            params["caption"] = caption[:1000]
-        return api("sendDocument", files=files, timeout=180, **params)
-
-
 def download_file(file_id, dest):
     data = api("getFile", file_id=file_id)
     if not data.get("ok"):
@@ -140,35 +233,93 @@ def download_file(file_id, dest):
     return dest
 
 
+# ---------------------------------------------------------------- identity
+def is_owner(user):
+    if not user:
+        return False
+    if OWNER_ID and str(user.get("id")) == OWNER_ID:
+        return True
+    if OWNER_USERNAME and (user.get("username") or "").lower() == OWNER_USERNAME.lower():
+        return True
+    return False
+
+
+def is_banned(user):
+    with _state_lock:
+        return str(user.get("id")) in _state.get("banned", [])
+
+
 # ---------------------------------------------------------------- keyboards
-def main_keyboard(chat_id):
-    st = get_state(chat_id)
-    return {
-        "keyboard": [
-            [{"text": f"🎙️ الصوت: {VOICES[st['voice']]['label']}"}, {"text": f"⚡ السرعة: {SPEEDS[st['speed']]}"}],
-            [{"text": "📄 ابعت ملف وأنا أقراه"}, {"text": "ℹ️ عن البوت"}],
-        ],
-        "resize_keyboard": True,
-        "is_persistent": True,
-    }
+def main_keyboard(chat_id, owner=False):
+    prefs = get_prefs(chat_id)
+    rows = [
+        [{"text": f"🎙️ الصوت: {VOICES[prefs['voice']]['label']}"}, {"text": f"⚡ السرعة: {SPEEDS[prefs['speed']]}"}],
+        [{"text": "📄 ابعت ملف وأنا أقراه"}, {"text": "👨‍💻 تواصل مع المطور"}],
+        [{"text": "ℹ️ عن البوت"}],
+    ]
+    if owner:
+        rows.insert(0, [{"text": "⚙️ لوحة التحكم"}])
+    return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
 
 def voice_keyboard(chat_id):
-    st = get_state(chat_id)
+    prefs = get_prefs(chat_id)
     rows = []
     for key, v in VOICES.items():
-        mark = "✅ " if key == st["voice"] else ""
+        mark = "✅ " if key == prefs["voice"] else ""
         rows.append([{"text": f"{mark}{v['label']}", "callback_data": f"v:{key}"}])
     return {"inline_keyboard": rows}
 
 
 def speed_keyboard(chat_id):
-    st = get_state(chat_id)
+    prefs = get_prefs(chat_id)
     row = []
     for key, label in SPEEDS.items():
-        mark = "✅ " if key == st["speed"] else ""
+        mark = "✅ " if key == prefs["speed"] else ""
         row.append({"text": f"{mark}{label}", "callback_data": f"s:{key}"})
     return {"inline_keyboard": [row]}
+
+
+def panel_keyboard():
+    with _state_lock:
+        channels = list(_state.get("channels", []))
+        users = len(_state.get("users", {}))
+        banned = len(_state.get("banned", []))
+    rows = [
+        [{"text": "➕ إضافة قناة اشتراك إجباري", "callback_data": "p:add"}],
+        [{"text": "➖ حذف قناة", "callback_data": "p:del"}],
+        [{"text": f"📊 المستخدمون: {users}", "callback_data": "p:users"}, {"text": f"🚫 المحظورون: {banned}", "callback_data": "p:bans"}],
+        [{"text": "📣 رسالة جماعية", "callback_data": "p:cast"}],
+    ]
+    if channels:
+        rows.append([{"text": "القنوات: " + " ، ".join(c["title"] for c in channels), "callback_data": "p:none"}])
+    return {"inline_keyboard": rows}
+
+
+# ---------------------------------------------------------------- membership
+def missing_channels(user_id):
+    with _state_lock:
+        channels = list(_state.get("channels", []))
+    missing = []
+    for ch in channels:
+        try:
+            data = api("getChatMember", chat_id=ch["id"], user_id=user_id)
+            status = (data.get("result") or {}).get("status")
+            if status in ("left", "kicked", None):
+                missing.append(ch)
+        except Exception:  # noqa: BLE001
+            continue
+    return missing
+
+
+def gate(chat_id, user, reply_to=None):
+    missing = missing_channels(user.get("id"))
+    if not missing:
+        return True
+    rows = [[{"text": f"📢 {ch['title']}", "url": ch.get("url") or "https://t.me/"}] for ch in missing]
+    rows.append([{"text": "✅ تحققت من الاشتراك", "callback_data": "chk"}])
+    send(chat_id, "عشان تستخدم البوت، اشترك في القنوات دي الأول:", {"inline_keyboard": rows})
+    return False
 
 
 # ---------------------------------------------------------------- text work
@@ -179,12 +330,10 @@ def is_arabic(text):
     letters = [c for c in text if c.isalpha()]
     if not letters:
         return True
-    arabic = len(ARABIC_RE.findall("".join(letters)))
-    return arabic / max(1, len(letters)) >= 0.25
+    return len(ARABIC_RE.findall("".join(letters))) / max(1, len(letters)) >= 0.25
 
 
 def clean_text(text):
-    # bidi and formatting controls that Arabic PDFs leave behind
     text = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\u061c\ufeff]", " ", text)
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
     text = unicodedata.normalize("NFKC", text)
@@ -222,30 +371,17 @@ def chunk_text(text, limit=CHUNK_CHARS):
 
 
 def extract_pdf(path):
-    """pdftotext first: it returns Arabic in logical order, pypdf often does not."""
     try:
-        out = subprocess.run(
-            ["pdftotext", "-enc", "UTF-8", path, "-"],
-            capture_output=True,
-            timeout=180,
-        )
+        out = subprocess.run(["pdftotext", "-enc", "UTF-8", path, "-"], capture_output=True, timeout=180)
         text = out.stdout.decode("utf-8", "replace")
         if out.returncode == 0 and len(text.strip()) > 20:
             return text
-    except FileNotFoundError:
+    except Exception:  # noqa: BLE001
         pass
-    except Exception as exc:  # noqa: BLE001
-        log(f"pdftotext failed: {exc}")
     from pypdf import PdfReader
 
     reader = PdfReader(path)
-    parts = []
-    for i, page in enumerate(reader.pages, 1):
-        try:
-            parts.append(page.extract_text() or "")
-        except Exception as exc:  # noqa: BLE001
-            log(f"pdf page {i}: {exc}")
-    return "\n".join(parts)
+    return "\n".join((p.extract_text() or "") for p in reader.pages)
 
 
 def extract_docx(path):
@@ -281,86 +417,35 @@ def extract(path, name):
 
 
 # ---------------------------------------------------------------- synthesis
-def model_dir(lang):
-    return os.path.join(MODELS, lang)
-
-
 def synth(text, voice_key, lang, out_wav, speed="1"):
     v = VOICES[voice_key]
     model = "en" if lang == "en" else "ar"
-    # the English checkpoint only carries the English voice
-    if model == "en" and voice_key != "ryan":
-        voice_path = VOICES["ryan"]["voice"]
-    else:
-        voice_path = v["voice"]
+    voice_path = v["voice"] if model == "ar" or voice_key == "ryan" else VOICES["ryan"]["voice"]
     cmd = [
-        PTTS,
-        text,
-        "-m",
-        model_dir(model),
-        "--weights",
-        "model.q4k.gguf",
-        "--quant",
-        "q4k",
-        "--lang",
-        model,
-        "-v",
-        os.path.join(MODELS, voice_path),
-        "-o",
-        out_wav,
+        PTTS, text, "-m", os.path.join(MODELS, model), "--weights", "model.q4k.gguf",
+        "--quant", "q4k", "--lang", model, "-v", os.path.join(MODELS, voice_path), "-o", out_wav,
     ]
     with _synth_lock:
         started = time.time()
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
         if proc.returncode != 0:
             log(proc.stderr[-2000:])
             raise RuntimeError("synthesis failed")
         log(f"synthesised {len(text)} chars in {time.time() - started:.2f}s")
     if speed and speed != "1":
         tmp = out_wav + ".spd.wav"
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", out_wav, "-filter:a", f"atempo={speed}", tmp],
-            check=True,
-        )
+        subprocess.run([FFMPEG, "-y", "-v", "error", "-i", out_wav, "-filter:a", f"atempo={speed}", tmp], check=True)
         os.replace(tmp, out_wav)
     return out_wav
 
 
 def to_ogg(wav_path, ogg_path):
     subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            wav_path,
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "32k",
-            "-ar",
-            "48000",
-            "-ac",
-            "1",
-            ogg_path,
-        ],
+        [FFMPEG, "-y", "-v", "error", "-i", wav_path, "-c:a", "libopus", "-b:a", "32k",
+         "-ar", "48000", "-ac", "1", ogg_path],
         check=True,
     )
     return ogg_path
-
-
-def duration_of(path):
-    try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        return float(out.stdout.strip())
-    except Exception:  # noqa: BLE001
-        return None
 
 
 # ---------------------------------------------------------------- handlers
@@ -376,30 +461,23 @@ ABOUT = (
     "*بوت تحويل النص إلى كلام*\n\n"
     "• أي نص إلى رسالة صوتية\n"
     "• ملفات PDF ووورد والنصوص\n"
-    "• أربعة أصوات عربية، وسرعة قراءة قابلة للتغيير\n\n"
-    "النصوص الطويلة بتتقسّم لأجزاء، وكل جزء بيوصلك كرسالة صوتية لوحده."
+    "• أربعة أصوات عربية، وسرعة قراءة قابلة للتغيير\n"
+    "• النصوص الطويلة بتتقسّم لأجزاء، وكل جزء بيوصلك لوحده\n\n"
+    "من تطوير: " + DEV_NAME
 )
 
 
 def handle_text(chat_id, text, message_id=None):
-    st = get_state(chat_id)
+    prefs = get_prefs(chat_id)
     text = clean_text(text)
     if not text:
         return
     if len(text) > MAX_CHARS:
-        send(
-            chat_id,
-            f"النص طويل شوية ({len(text)} حرف). أقصى حد في المرة الواحدة {MAX_CHARS} حرف. "
-            "قسّمه على مرتين، أو ابعته كملف وأنا أقرأه كله.",
-            main_keyboard(chat_id),
-        )
+        send(chat_id, f"النص طويل شوية ({len(text)} حرف). أقصى حد في المرة {MAX_CHARS} حرف، "
+                      "أو ابعته كملف وأنا أقرأه كله.", main_keyboard(chat_id, is_owner({"id": chat_id})))
         return
     chunks = chunk_text(text)[:MAX_PARTS]
-    notice = None
-    if message_id:
-        notice = edit(chat_id, message_id, f"بجهّز الصوت بصوت {VOICES[st['voice']]['label']}…")
-    else:
-        notice = send(chat_id, f"بجهّز الصوت بصوت {VOICES[st['voice']]['label']}…")
+    notice = send(chat_id, f"بجهّز الصوت بصوت {VOICES[prefs['voice']]['label']}…")
     notice_id = (notice or {}).get("result", {}).get("message_id")
     try:
         for idx, chunk in enumerate(chunks, 1):
@@ -407,12 +485,10 @@ def handle_text(chat_id, text, message_id=None):
             base = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{idx}")
             wav, ogg = base + ".wav", base + ".ogg"
             try:
-                synth(chunk, st["voice"], lang, wav, st["speed"])
+                synth(chunk, prefs["voice"], lang, wav, prefs["speed"])
                 to_ogg(wav, ogg)
-                caption = None
-                if st.get("caption") and len(chunks) > 1:
-                    caption = f"الجزء {idx} من {len(chunks)}"
-                send_voice(chat_id, ogg, caption=caption, duration=duration_of(ogg))
+                caption = f"الجزء {idx} من {len(chunks)}" if len(chunks) > 1 else None
+                send_voice(chat_id, ogg, caption=caption)
             finally:
                 for p in (wav, ogg):
                     if os.path.exists(p):
@@ -428,19 +504,14 @@ def handle_text(chat_id, text, message_id=None):
             send(chat_id, msg)
 
 
-def handle_document(chat_id, doc):
+def handle_document(chat_id, doc, user):
     name = doc.get("file_name") or "file"
-    size = doc.get("file_size") or 0
-    if size > 20 * 1024 * 1024:
-        send(chat_id, "الملف كبير جدا. أقصى حجم 20 ميجا.", main_keyboard(chat_id))
+    if (doc.get("file_size") or 0) > 20 * 1024 * 1024:
+        send(chat_id, "الملف كبير جدا. أقصى حجم 20 ميجا.")
         return
     lower = name.lower()
     if lower.endswith((".doc", ".rtf", ".odt", ".epub")):
-        send(
-            chat_id,
-            "الصيغة دي مش مدعومة مباشرة. حوّل الملف إلى PDF أو docx وابعته تاني.",
-            main_keyboard(chat_id),
-        )
+        send(chat_id, "الصيغة دي مش مدعومة مباشرة. حوّل الملف إلى PDF أو docx وابعته تاني.")
         return
     notice = send(chat_id, f"بنزّل الملف «{name}» وبقرأه…")
     notice_id = (notice or {}).get("result", {}).get("message_id")
@@ -454,12 +525,12 @@ def handle_document(chat_id, doc):
         text = clean_text(text)
         if len(text) < 20:
             if notice_id:
-                edit(chat_id, notice_id, "الملف مفيهوش نص أقرأه. لو الملف صور ممسوحة، محتاج نسخة فيها نص.")
+                edit(chat_id, notice_id, "الملف مفيهوش نص أقرأه.")
             return
         if notice_id:
             api("deleteMessage", chat_id=chat_id, message_id=notice_id)
-        handle_text(chat_id, text[:MAX_CHARS * 4])
-    except Exception as exc:  # noqa: BLE001
+        handle_text(chat_id, text[:MAX_CHARS])
+    except Exception:  # noqa: BLE001
         log(traceback.format_exc())
         msg = "مش قادر أقرأ الملف ده. جرّب PDF أو docx أو ملف نصي."
         if notice_id:
@@ -471,69 +542,249 @@ def handle_document(chat_id, doc):
             os.remove(local)
 
 
+def panel(chat_id, message_id=None):
+    text = ("⚙️ *لوحة التحكم*\n\n"
+            "من هنا تتحكم في البوت: قنوات الاشتراك الإجباري، المستخدمين، الحظر، والرسائل الجماعية.")
+    kb = panel_keyboard()
+    if message_id:
+        edit(chat_id, message_id, text, kb)
+    else:
+        send(chat_id, text, kb, markdown=True)
+
+
+def handle_callback(cq):
+    chat_id = cq["message"]["chat"]["id"]
+    user = cq.get("from") or {}
+    data = cq.get("data", "")
+    api("answerCallbackQuery", callback_query_id=cq["id"])
+    message_id = cq["message"]["message_id"]
+
+    if data == "chk":
+        if gate(chat_id, user):
+            send(chat_id, "تمام، اشتراكك مؤكد. ابعتلي النص أو الملف.", main_keyboard(chat_id, is_owner(user)))
+        return
+
+    if data.startswith("v:"):
+        key = data.split(":", 1)[1]
+        if key in VOICES:
+            set_prefs(chat_id, voice=key)
+            send(chat_id, f"الصوت بقى {VOICES[key]['label']}.", main_keyboard(chat_id, is_owner(user)))
+        return
+
+    if data.startswith("s:"):
+        key = data.split(":", 1)[1]
+        if key in SPEEDS:
+            set_prefs(chat_id, speed=key)
+            send(chat_id, f"السرعة بقت {SPEEDS[key]}.", main_keyboard(chat_id, is_owner(user)))
+        return
+
+    if not data.startswith("p:"):
+        return
+    if not is_owner(user):
+        send(chat_id, "الأمر ده لصاحب البوت بس.")
+        return
+
+    action = data.split(":", 1)[1]
+    if action == "none":
+        return
+    if action == "add":
+        send(chat_id, "ابعت يوزر القناة أو رابطها أو معرّفها (مثال: @mnb2t أو https://t.me/mnb2t أو -1001234567890).")
+        set_prefs(chat_id, pending="add_channel")
+        return
+    if action == "del":
+        with _state_lock:
+            channels = list(_state.get("channels", []))
+        if not channels:
+            send(chat_id, "مفيش قنوات مضافة.")
+            return
+        rows = [[{"text": f"🗑 {c['title']}", "callback_data": f"p:rm:{i}"}] for i, c in enumerate(channels)]
+        edit(chat_id, message_id, "اختار القناة اللي تحذفها:", {"inline_keyboard": rows})
+        return
+    if action.startswith("rm:"):
+        idx = int(action.split(":", 1)[1])
+        with _state_lock:
+            channels = _state.get("channels", [])
+            if 0 <= idx < len(channels):
+                removed = channels.pop(idx)
+            else:
+                removed = None
+        save_state()
+        send(chat_id, f"اتشالت: {removed['title']}" if removed else "مش موجودة.", main_keyboard(chat_id, True))
+        return
+    if action == "users":
+        with _state_lock:
+            users = dict(_state.get("users", {}))
+        total = len(users)
+        recent = sorted(users.items(), key=lambda kv: kv[1].get("last", 0), reverse=True)[:10]
+        lines = [f"👥 إجمالي المستخدمين: {total}", "", "آخر 10:"]
+        for uid, info in recent:
+            lines.append(f"• {info.get('name','')} @{info.get('username','')} — {uid}")
+        send(chat_id, "\n".join(lines))
+        return
+    if action == "bans":
+        with _state_lock:
+            banned = list(_state.get("banned", []))
+        send(chat_id, "🚫 المحظورون:\n" + ("\n".join(banned) if banned else "لا أحد") +
+             "\n\nللحظر أو فك الحظر: /ban <id> أو /unban <id>")
+        return
+    if action == "cast":
+        send(chat_id, "ابعت الرسالة اللي تحب تبعتها لكل المستخدمين، وهتتبعت زي ما هي.")
+        set_prefs(chat_id, pending="broadcast")
+        return
+
+
+def broadcast(text):
+    with _state_lock:
+        users = list(_state.get("users", {}).keys())
+    sent = 0
+    for uid in users:
+        res = api("sendMessage", chat_id=uid, text=text, disable_web_page_preview=True)
+        if res.get("ok"):
+            sent += 1
+        time.sleep(0.05)
+    return sent
+
+
+def add_channel(chat_id, raw):
+    raw = raw.strip()
+    if raw.startswith("https://t.me/"):
+        raw = "@" + raw.split("t.me/")[1].split("/")[0].split("?")[0]
+    if raw and not raw.startswith(("@", "-")) and not raw.lstrip("-").isdigit():
+        raw = "@" + raw
+    data = api("getChat", chat_id=raw)
+    if not data.get("ok"):
+        send(chat_id, "مش لاقي القناة دي. تأكد إن البوت عضو فيها أو إن اليوزر صح.")
+        return False
+    result = data["result"]
+    title = result.get("title") or raw
+    username = result.get("username")
+    entry = {"id": result["id"], "title": title,
+             "url": f"https://t.me/{username}" if username else None}
+    with _state_lock:
+        channels = _state.setdefault("channels", [])
+        if any(c["id"] == entry["id"] for c in channels):
+            send(chat_id, "القناة مضافة بالفعل.")
+            return False
+        channels.append(entry)
+    save_state()
+    send(chat_id, f"✅ اتضافت قناة الاشتراك الإجباري: {title}", main_keyboard(chat_id, True))
+    return True
+
+
 def handle_update(update):
     try:
         if "message" in update:
             msg = update["message"]
             chat_id = msg["chat"]["id"]
-            if "document" in msg:
-                handle_document(chat_id, msg["document"])
+            user = msg.get("from") or {}
+            if user.get("is_bot"):
                 return
+            note_user(user)
+            if is_banned(user):
+                send(chat_id, "أنت محظور من استخدام البوت.")
+                return
+            owner = is_owner(user)
             text = msg.get("text") or ""
+
+            if text.startswith("/id"):
+                send(chat_id, f"معرّفك: {user.get('id')}\nاليوزر: @{user.get('username','')}")
+                return
+            if text.startswith("/ban") or text.startswith("/unban"):
+                if not owner:
+                    return
+                parts = text.split()
+                if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
+                    send(chat_id, "اكتب المعرّف بعد الأمر.")
+                    return
+                target = parts[1]
+                with _state_lock:
+                    banned = _state.setdefault("banned", [])
+                    if text.startswith("/ban"):
+                        if target not in banned:
+                            banned.append(target)
+                    elif target in banned:
+                        banned.remove(target)
+                save_state()
+                send(chat_id, "تم.")
+                return
+
+            prefs = get_prefs(chat_id)
+            pending = prefs.get("pending")
+            if pending and owner and text and not text.startswith("/"):
+                set_prefs(chat_id, pending=None)
+                if pending == "add_channel":
+                    add_channel(chat_id, text)
+                    return
+                if pending == "broadcast":
+                    n = broadcast(text)
+                    send(chat_id, f"اتبعتت لـ {n} مستخدم.", main_keyboard(chat_id, True))
+                    return
+
+            if "document" in msg:
+                if not gate(chat_id, user):
+                    return
+                handle_document(chat_id, msg["document"], user)
+                return
+
             reply = msg.get("reply_to_message") or {}
-            if reply and text and not text.startswith(("/", "🎙️", "⚡", "📄", "ℹ️")):
+            if reply and text and not text.startswith(("/", "🎙️", "⚡", "📄", "ℹ️", "👨‍💻", "⚙️")):
                 quoted = (reply.get("text") or reply.get("caption") or "").strip()
-                if quoted and not quoted.startswith(("🎙️", "⚡", "📄", "ℹ️")):
+                if quoted and not quoted.startswith(("🎙️", "⚡", "📄", "ℹ️", "👨‍💻", "⚙️")):
                     text = quoted
                 elif reply.get("document"):
-                    handle_document(chat_id, reply["document"])
+                    if gate(chat_id, user):
+                        handle_document(chat_id, reply["document"], user)
                     return
+
             if text.startswith("/start"):
-                send(chat_id, WELCOME, main_keyboard(chat_id))
+                send(chat_id, WELCOME, main_keyboard(chat_id, owner), markdown=True)
+                return
+            if text.startswith("/panel"):
+                if owner:
+                    panel(chat_id)
+                return
+            if text in ("⚙️ لوحة التحكم",):
+                if owner:
+                    panel(chat_id)
                 return
             if text in ("ℹ️ عن البوت", "/about", "/help"):
-                send(chat_id, ABOUT, main_keyboard(chat_id))
+                send(chat_id, ABOUT, main_keyboard(chat_id, owner), markdown=True)
+                return
+            if text in ("👨‍💻 تواصل مع المطور", "/dev"):
+                send(chat_id, f"👨‍💻 *تواصل مع المطور*\n\n{DEV_NAME}\n{DEV_CONTACT}\n\n"
+                              "لأي اقتراح أو مشكلة في البوت، كلّمني على حسابي فوق.", markdown=True)
                 return
             if text.startswith("🎙️"):
-                send(chat_id, "اختار الصوت:", {"inline_keyboard": voice_keyboard(chat_id)["inline_keyboard"]})
+                send(chat_id, "اختار الصوت:", voice_keyboard(chat_id))
                 return
             if text.startswith("⚡"):
                 send(chat_id, "اختار سرعة القراءة:", speed_keyboard(chat_id))
                 return
             if text.startswith("📄"):
-                send(chat_id, "ابعتلي الملف نفسه وأنا أقرأه لك. PDF، docx، أو نص.")
+                send(chat_id, "ابعتلي الملف نفسه وأنا أقرأه لك: PDF أو docx أو نص.")
                 return
             if text.startswith("/"):
-                send(chat_id, WELCOME, main_keyboard(chat_id))
+                send(chat_id, WELCOME, main_keyboard(chat_id, owner), markdown=True)
                 return
             if text.strip():
+                if not gate(chat_id, user):
+                    return
                 handle_text(chat_id, text, msg.get("message_id"))
+
         elif "callback_query" in update:
-            cq = update["callback_query"]
-            chat_id = cq["message"]["chat"]["id"]
-            data = cq.get("data", "")
-            api("answerCallbackQuery", callback_query_id=cq["id"])
-            if data.startswith("v:"):
-                key = data.split(":", 1)[1]
-                if key in VOICES:
-                    set_state(chat_id, voice=key)
-                    send(chat_id, f"الصوت بقى *{VOICES[key]['label']}*.", main_keyboard(chat_id))
-            elif data.startswith("s:"):
-                key = data.split(":", 1)[1]
-                if key in SPEEDS:
-                    set_state(chat_id, speed=key)
-                    send(chat_id, f"السرعة بقت *{SPEEDS[key]}*.", main_keyboard(chat_id))
+            handle_callback(update["callback_query"])
     except Exception:  # noqa: BLE001
         log(traceback.format_exc())
 
 
 # ---------------------------------------------------------------- transports
 def run_polling():
+    api("deleteWebhook", drop_pending_updates=False)
     offset = None
     log("polling")
     while True:
         try:
-            params = {"timeout": 30}
+            params = {"timeout": 30, "allowed_updates": json.dumps(["message", "callback_query"])}
             if offset:
                 params["offset"] = offset
             data = api("getUpdates", timeout=45, **params)
@@ -570,17 +821,20 @@ class Hook(BaseHTTPRequestHandler):
 
 def run_webhook():
     hook = f"{WEBHOOK_URL.rstrip('/')}/hook/{SECRET}"
-    res = api("setWebhook", url=hook, allowed_updates=json.dumps(["message", "callback_query"]))
-    log(f"setWebhook {hook}: {res}")
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Hook)
-    log(f"webhook server on {PORT}")
-    server.serve_forever()
+    log(f"setWebhook {hook}: {api('setWebhook', url=hook, allowed_updates=json.dumps(['message', 'callback_query']))}")
+    ThreadingHTTPServer(("0.0.0.0", PORT), Hook).serve_forever()
 
 
 def main():
     if not TOKEN:
         print("BOT_TOKEN is missing", file=sys.stderr)
         return 2
+    if OWNER_ID:
+        try:
+            api("getChat", chat_id=OWNER_ID)
+        except Exception:  # noqa: BLE001
+            pass
+    load_state()
     if BOT_MODE == "webhook" and WEBHOOK_URL:
         run_webhook()
     else:
