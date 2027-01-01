@@ -612,6 +612,7 @@ class Job:
         self.cancelled = False
         self.started = time.time()
         self.ticker_stop = threading.Event()
+        self.percent = 0
 
 
 def job_keyboard():
@@ -638,6 +639,12 @@ def start_job(chat_id, text, voice, speed):
     return job
 
 
+def progress_bar(percent):
+    percent = max(0, min(100, int(percent)))
+    filled = int(round(percent / 10))
+    return "\u2588" * filled + "\u2591" * (10 - filled) + f"  {percent}%"
+
+
 def _status(chat_id, message_id, text):
     if message_id:
         edit(chat_id, message_id, text)
@@ -649,7 +656,9 @@ def _run_ticker(job, chat_id, notice_id, voice_label):
     started = time.time()
     while not job.ticker_stop.wait(20):
         elapsed = int(time.time() - started)
-        _status(chat_id, notice_id, f"جارٍ التحويل إلى صوت {voice_label}… ما زال يعمل، مضى {elapsed} ثانية.")
+        _status(chat_id, notice_id,
+                f"جارٍ التحويل إلى صوت {voice_label}\n{progress_bar(job.percent)}\n"
+                f"ما زال يعمل، مضى {elapsed} ثانية.")
 
 
 def run_job(job):
@@ -660,7 +669,8 @@ def run_job(job):
     log(f"job start: {len(job.text)} chars, {total} chunks, voice={job.voice}")
     for i, ch in enumerate(job.chunks):
         log(f"chunk {i + 1}/{total}: {len(ch)} chars, first10={ch[:10]!r}, last10={ch[-10:]!r}")
-    notice = send(chat_id, f"تم استلام النص. جارٍ التحويل إلى صوت {voice_label}…")
+    notice = send(chat_id, f"تم استلام النص ({len(job.text)} حرفًا).\nجارٍ التحويل إلى صوت {voice_label}\n"
+                           f"{progress_bar(0)}")
     notice_id = (notice or {}).get("result", {}).get("message_id")
     threading.Thread(target=_run_ticker, args=(job, chat_id, notice_id, voice_label), daemon=True).start()
     parts = []
@@ -682,8 +692,9 @@ def run_job(job):
                 break
             job.idx += 1
             set_prefs(chat_id, resume=job.idx if job.idx < total else 0)
-            percent = int(job.idx * 100 / total)
-            _status(chat_id, notice_id, f"جارٍ التحويل إلى صوت {voice_label}… {percent}%")
+            job.percent = int(job.idx * 100 / total)
+            _status(chat_id, notice_id,
+                    f"جارٍ التحويل إلى صوت {voice_label}\n{progress_bar(job.percent)}")
 
         audio_path = None
         if parts and not job.cancelled:
