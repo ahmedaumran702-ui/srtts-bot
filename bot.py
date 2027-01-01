@@ -538,48 +538,22 @@ def synth(text, voice_key, lang, out_wav, speed="1"):
     return out_wav
 
 
-RATE = 24000
-
-
-def _normalize_wav(path):
-    """Force every part to the same sample rate, channels and sample width."""
-    out = path + ".norm.wav"
-    subprocess.run(
-        [FFMPEG, "-y", "-v", "error", "-i", path, "-ar", str(RATE), "-ac", "1",
-         "-c:a", "pcm_s16le", out],
-        check=True,
-    )
-    return out
-
-
-def concat_wavs(paths, out_wav):
-    import wave
-
-    normalized = []
+def join_mp3(parts, out_mp3):
+    if len(parts) == 1:
+        os.replace(parts[0], out_mp3)
+        log(f"single part -> {out_mp3}")
+        return out_mp3
+    listfile = out_mp3 + ".list.txt"
+    with open(listfile, "w", encoding="utf-8") as fh:
+        for path in parts:
+            fh.write("file '%s'\n" % path.replace("'", "'\\''"))
     try:
-        for path in paths:
-            normalized.append(_normalize_wav(path))
-        frames = []
-        for path in normalized:
-            with wave.open(path, "rb") as fh:
-                frames.append((fh.getframerate(), fh.readframes(fh.getnframes())))
-        rates = sorted({r for r, _ in frames})
-        if len(rates) != 1:
-            raise RuntimeError(f"اختلاف في معدل العينات: {rates}")
-        with wave.open(out_wav, "wb") as out:
-            out.setnchannels(1)
-            out.setsampwidth(2)
-            out.setframerate(rates[0])
-            for _, block in frames:
-                out.writeframes(block)
-        total = sum(len(b) for _, b in frames)
-        log(f"concatenated {len(frames)} parts at {rates[0]}Hz, {total} bytes PCM, "
-            f"{total / (rates[0] * 2):.1f}s")
-        return out_wav
+        subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                        "-i", listfile, "-c", "copy", out_mp3], check=True)
     finally:
-        for path in normalized:
-            if os.path.exists(path):
-                os.remove(path)
+        os.remove(listfile)
+    log(f"joined {len(parts)} mp3 parts -> {out_mp3} ({os.path.getsize(out_mp3)} bytes)")
+    return out_mp3
 
 
 def to_mp3(wav_path, mp3_path):
@@ -729,7 +703,12 @@ def run_job(job):
             wav = base + ".wav"
             try:
                 synth(chunk, job.voice, lang, wav, job.speed)
-                parts.append(wav)
+                if not os.path.exists(wav):
+                    raise RuntimeError("لم يُكتب ملف الصوت")
+                part_mp3 = base + ".mp3"
+                to_mp3(wav, part_mp3)
+                os.remove(wav)
+                parts.append(part_mp3)
             except Exception as exc:  # noqa: BLE001
                 log(traceback.format_exc())
                 failed = exc
@@ -744,23 +723,10 @@ def run_job(job):
         if parts and not job.cancelled:
             _status(chat_id, notice_id, "جارٍ تجهيز الملف الصوتي…")
             try:
-                joined = os.path.join(job.dir, "all.wav")
-                mp3 = joined[:-4] + ".mp3"
-                if len(parts) == 1:
-                    os.replace(parts[0], joined)
-                else:
-                    concat_wavs(parts, joined)
-                to_mp3(joined, mp3)
-                import wave as _wave
-                info = []
-                for p in parts:
-                    with _wave.open(p, "rb") as fh:
-                        info.append((fh.getnframes(), fh.getframerate()))
-                total_sec = sum(n / float(r) for n, r in info)
-                log("parts: " + ", ".join(f"{n}/{r}={n / float(r):.1f}s" for n, r in info)
-                    + f" | total {total_sec:.1f}s | merged mp3 {os.path.getsize(mp3)}B")
+                mp3 = os.path.join(job.dir, "all.mp3")
+                join_mp3(parts, mp3)
                 audio_path = mp3
-                for path in parts + [joined]:
+                for path in parts:
                     if os.path.exists(path) and path != mp3:
                         os.remove(path)
             except Exception as exc:  # noqa: BLE001
