@@ -847,32 +847,54 @@ AI_SYSTEM = (
 )
 
 
+GROQ_FALLBACKS = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile",
+                  "openai/gpt-oss-20b", "qwen/qwen3-32b", "gemma2-9b-it"]
+
+
+def groq_models(key):
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models",
+                         headers={"Authorization": f"Bearer {key}"}, timeout=30)
+        if r.ok:
+            ids = [m.get("id") for m in r.json().get("data", []) if m.get("id")]
+            log(f"groq models available: {ids[:12]}")
+            return ids
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+    return []
+
+
 def ask_ai(question):
     key = os.environ.get("GROQ_API_KEY", "").strip()
     if key:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
-                    "messages": [{"role": "system", "content": AI_SYSTEM},
-                                 {"role": "user", "content": question}],
-                    "max_tokens": 700,
-                    "temperature": 0.3,
-                },
-                timeout=60,
-            )
-            data = r.json()
-            if "choices" not in data:
-                log(f"groq error: status={r.status_code} body={str(data)[:400]}")
-            else:
-                answer = data["choices"][0]["message"]["content"].strip()
-                if answer:
-                    log("ai answered via groq")
-                    return answer
-        except Exception:  # noqa: BLE001
-            log(traceback.format_exc())
+        models = [os.environ.get("GROQ_MODEL", "").strip()] if os.environ.get("GROQ_MODEL") else []
+        available = groq_models(key)
+        ordered = [m for m in models if m] + [m for m in GROQ_FALLBACKS if m in available]
+        ordered += [m for m in available if m not in ordered and "whisper" not in m and "tts" not in m]
+        for model in ordered[:4]:
+            try:
+                r = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={
+                        "model": model,
+                        "messages": [{"role": "system", "content": AI_SYSTEM},
+                                     {"role": "user", "content": question}],
+                        "max_tokens": 700,
+                        "temperature": 0.3,
+                    },
+                    timeout=60,
+                )
+                data = r.json()
+                if "choices" in data:
+                    answer = data["choices"][0]["message"]["content"].strip()
+                    if answer:
+                        log(f"ai answered via groq/{model}")
+                        return answer
+                else:
+                    log(f"groq {model} error: {str(data)[:300]}")
+            except Exception:  # noqa: BLE001
+                log(traceback.format_exc())
     try:
         r = requests.post(
             "https://text.pollinations.ai/openai",
