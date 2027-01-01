@@ -1093,11 +1093,107 @@ def vision_candidates():
     return out
 
 
+_GEMINI_CACHE = {"ids": [], "ts": 0.0}
+
+
+def gemini_model_ids():
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        return []
+    if _GEMINI_CACHE["ids"] and time.time() - _GEMINI_CACHE["ts"] < 600:
+        return _GEMINI_CACHE["ids"]
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         params={"key": key, "pageSize": 200}, timeout=30)
+        if r.ok:
+            ids = []
+            for m in r.json().get("models", []):
+                if "generateContent" in (m.get("supportedGenerationMethods") or []):
+                    ids.append((m.get("name") or "").replace("models/", ""))
+            _GEMINI_CACHE.update({"ids": ids, "ts": time.time()})
+            return ids
+        log(f"gemini models error {r.status_code}: {r.text[:200]}")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+    return []
+
+
+def gemini_candidates():
+    env = os.environ.get("GEMINI_VISION_MODEL", "").strip()
+    picked = []
+    for mid in gemini_model_ids():
+        low = mid.lower()
+        if "image" in low or "tts" in low or "audio" in low or "embedding" in low:
+            continue
+        if "flash" in low or "pro" in low:
+            picked.append(mid)
+    picked.sort(key=lambda m: (0 if "2.5-flash" in m else 1 if "flash" in m else 2, len(m)))
+    out = []
+    for mid in ([env] if env else []) + picked:
+        if mid and mid not in out:
+            out.append(mid)
+    return out[:4]
+
+
+def gemini_describe(path, question):
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        return "", "", "لا يوجد مفتاح Gemini"
+    try:
+        import base64
+        import mimetypes
+        mime = mimetypes.guess_type(path)[0] or "image/jpeg"
+        if mime not in ("image/jpeg", "image/png", "image/webp", "image/heic"):
+            mime = "image/jpeg"
+        with open(path, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode()
+        cands = gemini_candidates()
+        if not cands:
+            return "", "", "لا يوجد موديل Gemini متاح"
+        last = ""
+        for model in cands:
+            try:
+                r = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": key},
+                    json={"contents": [{"parts": [
+                        {"text": question},
+                        {"inline_data": {"mime_type": mime, "data": b64}},
+                    ]}]},
+                    timeout=120,
+                )
+            except Exception:  # noqa: BLE001
+                last = f"{model}: {traceback.format_exc()[-140:]}"
+                continue
+            if r.ok:
+                try:
+                    parts = r.json()["candidates"][0]["content"]["parts"]
+                    txt = "".join(p.get("text", "") for p in parts).strip()
+                except Exception:  # noqa: BLE001
+                    txt = ""
+                if txt:
+                    log(f"gemini vision ok: {model}")
+                    return txt, f"gemini:{model}", ""
+                last = f"{model}: رد فارغ"
+            else:
+                last = f"{model}: {r.status_code} {r.text[:180]}"
+                log(f"gemini vision fail: {last}")
+                if r.status_code in (400, 403):
+                    continue
+        return "", "", last
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+        return "", "", traceback.format_exc()[-200:]
+
+
 def describe_image(path, question="صف هذه الصورة بالعربية الفصحى بإيجاز."):
     """Return (text, model_used, error_text)."""
     key = os.environ.get("GROQ_API_KEY", "").strip()
     if not key:
-        return "", "", "لا يوجد مفتاح Groq"
+        gtxt, gmodel, gerr = gemini_describe(path, question)
+        if gtxt:
+            return gtxt, gmodel, ""
+        return "", "", gerr or "لا يوجد مفتاح Groq"
     try:
         size = os.path.getsize(path)
         if size > 3500000:
@@ -1106,9 +1202,9 @@ def describe_image(path, question="صف هذه الصورة بالعربية ا�
         with open(path, "rb") as fh:
             b64 = base64.b64encode(fh.read()).decode()
         cands = vision_candidates()
+        last = "لا يوجد موديل صور في مفتاح Groq"
         if not cands:
-            return "", "", "لا يوجد موديل صور في قائمة المفتاح"
-        last = ""
+            log("no groq vision model listed")
         for model in cands:
             try:
                 r = requests.post(
@@ -1143,10 +1239,14 @@ def describe_image(path, question="صف هذه الصورة بالعربية ا�
                 log(f"vision fail: {last}")
                 if r.status_code in (401, 403):
                     break
-        return "", "", last
+        log(f"groq vision unavailable, trying gemini: {last[:120]}")
     except Exception:  # noqa: BLE001
         log(traceback.format_exc())
-        return "", "", traceback.format_exc()[-200:]
+        last = traceback.format_exc()[-160:]
+    gtxt, gmodel, gerr = gemini_describe(path, question)
+    if gtxt:
+        return gtxt, gmodel, ""
+    return "", "", (last + " | " + gerr)[:400]
 
 
 EXT_BY_LANG = {"python": "py", "py": "py", "javascript": "js", "js": "js", "json": "json",
@@ -1636,6 +1736,13 @@ def handle_update(update):
                 finally:
                     if os.path.exists(tmp):
                         os.remove(tmp)
+                return
+            if text.startswith("/gmodels") and owner:
+                ids = gemini_model_ids()
+                cands = gemini_candidates()
+                body = (f"موديلات Gemini: {len(ids)}\n" + "\n".join(ids[:60])
+                        + "\n\nمرشحة: " + (", ".join(cands) if cands else "لا شيء"))
+                send(chat_id, body[:3500])
                 return
             if text.startswith("/vmodels") and owner:
                 ids = groq_model_ids()
