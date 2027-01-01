@@ -191,14 +191,14 @@ def note_user(user):
 
 
 # ---------------------------------------------------------------- telegram
-def api(method, files=None, timeout=60, **params):
+def api(method, files=None, http_timeout=60, **params):
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
     for attempt in range(3):
         try:
             if files:
-                r = requests.post(url, data=params, files=files, timeout=timeout)
+                r = requests.post(url, data=params, files=files, timeout=http_timeout)
             else:
-                r = requests.post(url, data=params, timeout=timeout)
+                r = requests.post(url, data=params, timeout=http_timeout)
             data = r.json()
             if not data.get("ok"):
                 log(f"{method} failed: {data}")
@@ -233,7 +233,7 @@ def send_voice(chat_id, path, caption=None, duration=None):
             params["caption"] = caption[:1000]
         if duration:
             params["duration"] = int(duration)
-        return api("sendVoice", files=files, timeout=180, **params)
+        return api("sendVoice", files=files, http_timeout=180, **params)
 
 
 def download_file(file_id, dest):
@@ -804,7 +804,7 @@ def run_polling():
             params = {"timeout": 30, "allowed_updates": json.dumps(["message", "callback_query"])}
             if offset:
                 params["offset"] = offset
-            data = api("getUpdates", timeout=45, **params)
+            data = api("getUpdates", http_timeout=45, **params)
             for update in data.get("result", []):
                 offset = update["update_id"] + 1
                 threading.Thread(target=handle_update, args=(update,), daemon=True).start()
