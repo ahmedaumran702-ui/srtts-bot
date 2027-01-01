@@ -613,6 +613,8 @@ class Job:
         self.started = time.time()
         self.ticker_stop = threading.Event()
         self.percent = 0
+        self.dir = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{id(self) % 10000}")
+        os.makedirs(self.dir, exist_ok=True)
 
 
 def job_keyboard():
@@ -628,14 +630,32 @@ def current_job(chat_id):
         return _jobs.get(chat_id)
 
 
+_chat_locks = {}
+_chat_locks_guard = threading.Lock()
+
+
+def _chat_lock(chat_id):
+    with _chat_locks_guard:
+        lock = _chat_locks.get(chat_id)
+        if lock is None:
+            lock = threading.Lock()
+            _chat_locks[chat_id] = lock
+        return lock
+
+
+def _run_serialized(job):
+    lock = _chat_lock(job.chat_id)
+    if lock.locked():
+        send(job.chat_id, "نصك في الانتظار، وسيبدأ تحويله بعد انتهاء النص الحالي.")
+    with lock:
+        run_job(job)
+
+
 def start_job(chat_id, text, voice, speed):
     job = Job(chat_id, text, voice, speed)
     with _jobs_lock:
-        running = _jobs.get(chat_id)
         _jobs[chat_id] = job
-    if running and not running.cancelled:
-        send(chat_id, "جارٍ تحويل النص السابق، وسأبدأ نصك بعد انتهائه.")
-    threading.Thread(target=run_job, args=(job,), daemon=True).start()
+    threading.Thread(target=_run_serialized, args=(job,), daemon=True).start()
     return job
 
 
@@ -681,7 +701,7 @@ def run_job(job):
                 break
             chunk = job.chunks[job.idx]
             lang = "en" if not is_arabic(chunk) else "ar"
-            base = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{job.idx}")
+            base = os.path.join(job.dir, f"part-{job.idx}")
             wav = base + ".wav"
             try:
                 synth(chunk, job.voice, lang, wav, job.speed)
@@ -700,13 +720,21 @@ def run_job(job):
         if parts and not job.cancelled:
             _status(chat_id, notice_id, "جارٍ تجهيز الملف الصوتي…")
             try:
-                joined = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-all.wav")
+                joined = os.path.join(job.dir, "all.wav")
                 mp3 = joined[:-4] + ".mp3"
                 if len(parts) == 1:
                     os.replace(parts[0], joined)
                 else:
                     concat_wavs(parts, joined)
                 to_mp3(joined, mp3)
+                import wave as _wave
+                info = []
+                for p in parts:
+                    with _wave.open(p, "rb") as fh:
+                        info.append((fh.getnframes(), fh.getframerate()))
+                total_sec = sum(n / float(r) for n, r in info)
+                log("parts: " + ", ".join(f"{n}/{r}={n / float(r):.1f}s" for n, r in info)
+                    + f" | total {total_sec:.1f}s | merged mp3 {os.path.getsize(mp3)}B")
                 audio_path = mp3
                 for path in parts + [joined]:
                     if os.path.exists(path) and path != mp3:
@@ -746,6 +774,12 @@ def run_job(job):
         _status(chat_id, notice_id, "حدث خطأ غير متوقع أثناء التحويل. أعد المحاولة.")
     finally:
         job.ticker_stop.set()
+        try:
+            for name in os.listdir(job.dir):
+                os.remove(os.path.join(job.dir, name))
+            os.rmdir(job.dir)
+        except OSError:
+            pass
 
 
 def resume_job(chat_id):
@@ -829,12 +863,18 @@ def handle_document(chat_id, doc, user):
         if text is None:
             raise RuntimeError("unsupported")
         text = clean_text(text)
+        log(f"document {name}: extracted {len(text)} chars")
         if len(text) < 20:
+            msg = "الملف لا يحتوي على نص قابل للقراءة، قد يكون صورة ممسوحة."
             if notice_id:
-                edit(chat_id, notice_id, "لا يحتوي الملف على نص قابل للقراءة.")
+                edit(chat_id, notice_id, msg)
+            else:
+                send(chat_id, msg)
             return
         if notice_id:
             api("deleteMessage", chat_id=chat_id, message_id=notice_id)
+        if len(text) > MAX_CHARS:
+            send(chat_id, f"الملف طويل ({len(text)} حرفًا)، وسأقرأ أول {MAX_CHARS} حرفًا منه في هذه المرة.")
         handle_text(chat_id, text[:MAX_CHARS])
     except Exception:  # noqa: BLE001
         log(traceback.format_exc())
@@ -990,7 +1030,26 @@ def add_channel(chat_id, raw):
     return True
 
 
+_seen_updates = []
+_seen_lock = threading.Lock()
+
+
+def _already_handled(update):
+    uid = update.get("update_id")
+    if uid is None:
+        return False
+    with _seen_lock:
+        if uid in _seen_updates:
+            return True
+        _seen_updates.append(uid)
+        del _seen_updates[:-500]
+    return False
+
+
 def handle_update(update):
+    if _already_handled(update):
+        log(f"duplicate update {update.get('update_id')} ignored")
+        return
     try:
         if "message" in update:
             msg = update["message"]
