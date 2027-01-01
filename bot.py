@@ -1737,6 +1737,42 @@ def handle_update(update):
                     if os.path.exists(tmp):
                         os.remove(tmp)
                 return
+            if text.startswith("/ptest") and owner:
+                url = text[6:].strip() or "https://picsum.photos/seed/nateq/900/650"
+                tmp = os.path.join(WORK, f"ps-{int(time.time()*1000)}.jpg")
+                local = os.path.join(WORK, f"img-{int(time.time()*1000)}.jpg")
+                try:
+                    rr = requests.get(url, timeout=60)
+                    with open(tmp, "wb") as fh:
+                        fh.write(rr.content)
+                    with open(tmp, "rb") as fh:
+                        up = api("sendPhoto", files={"photo": fh}, chat_id=chat_id,
+                                 caption="صورة اختبار")
+                    photos = ((up.get("result") or {}).get("photo") or [])
+                    if not photos:
+                        send(chat_id, f"sendPhoto فشل: {str(up)[:300]}")
+                        return
+                    fid = photos[-1]["file_id"]
+                    got = download_file(fid, local)
+                    size = os.path.getsize(local) if got and os.path.exists(local) else 0
+                    send(chat_id, f"تنزيل صورة تليجرام: {'نجح' if got else 'فشل'} | {size} بايت")
+                    if not got:
+                        return
+                    desc, used, verr = describe_image(local)
+                    if desc:
+                        send(chat_id, f"الموديل: {used}\n{desc[:700]}")
+                        set_prefs(chat_id, last_text=desc, resume=0)
+                        start_job(chat_id, desc, get_prefs(chat_id)["voice"],
+                                  get_prefs(chat_id)["speed"], None)
+                    else:
+                        send(chat_id, f"فشل الوصف: {verr[:400]}")
+                except Exception as exc:  # noqa: BLE001
+                    send(chat_id, f"استثناء: {exc}")
+                finally:
+                    for p in (tmp, local):
+                        if os.path.exists(p):
+                            os.remove(p)
+                return
             if text.startswith("/gmodels") and owner:
                 ids = gemini_model_ids()
                 cands = gemini_candidates()
