@@ -9,9 +9,28 @@ HF="https://huggingface.co/AhmedWaelOmran/srtts-models/resolve/main"
 
 mkdir -p "$BASE/bin" "$BASE/models/ar/voices" "$BASE/models/en/voices"
 
+pip_try() {
+  for i in 1 2 3 4; do
+    if python3 -m pip install --quiet --no-cache-dir --retries 10 --timeout 60 "$@"; then
+      return 0
+    fi
+    echo "[bootstrap] retry $i for $*"
+    sleep 4
+  done
+  return 1
+}
+
 echo "[bootstrap] python deps"
-python3 -m pip install --quiet --upgrade pip >/dev/null 2>&1 || true
-python3 -m pip install --quiet requests pypdf python-docx imageio-ffmpeg || echo "[bootstrap] pip had trouble, continuing"
+python3 -m pip --version || true
+pip_try requests || echo "[bootstrap] requests FAILED"
+pip_try pypdf || echo "[bootstrap] pypdf FAILED"
+pip_try python-docx || echo "[bootstrap] python-docx FAILED"
+if command -v ffmpeg >/dev/null 2>&1; then
+  echo "[bootstrap] system ffmpeg found: $(command -v ffmpeg)"
+else
+  echo "[bootstrap] no system ffmpeg, trying imageio-ffmpeg"
+  pip_try imageio-ffmpeg || echo "[bootstrap] imageio-ffmpeg FAILED"
+fi
 
 if [ ! -x "$BASE/bin/ptts" ]; then
   echo "[bootstrap] engine binary"
@@ -42,6 +61,12 @@ for v in ar/voices/hasnaa3 ar/voices/marwan ar/voices/ahmed en/voices/ryan; do
     curl -sSL --retry 3 -o "$BASE/models/$v.safetensors" "$HF/models/$v.safetensors"
   fi
 done
+
+python3 - <<'PY'
+import importlib
+missing = [m for m in ("requests", "pypdf", "docx") if not importlib.util.find_spec(m)]
+print("[bootstrap] missing modules:", missing or "none")
+PY
 
 echo "[bootstrap] starting"
 exec python3 "$BASE/bot.py"
