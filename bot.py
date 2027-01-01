@@ -667,6 +667,7 @@ FEATURES = (
     "• يقرأ لك الجواب بصوته بضغطة زر.\n"
     "• تختار نموذج الذكاء الاصطناعي من داخل قسم المحادثة.\n"
     "• يصف أي صورة ترسلها بالعربية.\n"
+    "• يفرّغ الرسائل الصوتية إلى نص، حتى مئة رسالة في اليوم.\n"
     "• ينزّل الصوت من روابط الفيديو.\n"
     "• يعمل كله من الأزرار، بلا أوامر ولا كتابة معقّدة.\n\n"
     "ملاحظة صادقة: بعض روابط يوتيوب ترفض التنزيل من السيرفر، وجرّب رابطًا آخر.\n"
@@ -1059,12 +1060,13 @@ def ask_ai(question, chat_id=None):
     return ""
 
 
-_ASR_ERR = {"msg": ""}
+_ASR_ERR = {"msg": "", "daily": False}
 
 
 def transcribe(path):
     """Return the transcript, or "" and leave the reason in _ASR_ERR."""
     key = os.environ.get("GROQ_API_KEY", "").strip()
+    _ASR_ERR["daily"] = False
     if not key:
         _ASR_ERR["msg"] = "لا يوجد مفتاح Groq"
         return ""
@@ -1094,8 +1096,11 @@ def transcribe(path):
                 _ASR_ERR["msg"] = ""
                 return text
             _ASR_ERR["msg"] = f"{model}: {r.status_code} {r.text[:220]}"
+            body_low = (r.text or "").lower()
+            _ASR_ERR["daily"] = (r.status_code == 429 and
+                                 ("per day" in body_low or "rpd" in body_low))
             log(f"asr error {model} {r.status_code}: {r.text[:220]}")
-            if r.status_code in (401, 403):
+            if r.status_code in (401, 403) or _ASR_ERR.get("daily"):
                 break
         except Exception:  # noqa: BLE001
             _ASR_ERR["msg"] = f"{model}: {traceback.format_exc()[-180:]}"
@@ -1732,6 +1737,12 @@ def handle_update(update):
                         if heard:
                             send(chat_id, f"سمعت: {heard[:300]}")
                             handle_text(chat_id, heard, msg.get("message_id"))
+                        elif _ASR_ERR.get("daily"):
+                            send(chat_id, "وصل البوت إلى حد التفريغ اليومي، مئة رسالة صوتية في اليوم. "
+                                          "يعود التفريغ بعد منتصف الليل بتوقيت غرينتش، أي الثانية صباحًا بتوقيتك. "
+                                          "ويمكنك الآن إرسال ما تريد كتابةً، وسأقرؤه لك بصوتي كالمعتاد.")
+                            if owner:
+                                send(chat_id, f"سبب: {_ASR_ERR['msg'][:300]}")
                         else:
                             send(chat_id, "لم أستطع تفريغ الرسالة الصوتية. أرسلها نصًا أو أعد المحاولة.")
                             if owner:
