@@ -437,21 +437,67 @@ def extract(path, name):
 
 
 # ---------------------------------------------------------------- synthesis
+_tts_cache = {}
+_tts_lock = threading.Lock()
+
+PY_VOICE = {"hasnaa": "hasnaa3", "marwan": "marwan", "ahmed": "ahmed", "ryan": "ryan"}
+
+
+def _py_engine(model, voice_name):
+    import ptts
+
+    key = (model, voice_name)
+    with _tts_lock:
+        engine = _tts_cache.get(key)
+        if engine is None:
+            engine = ptts.TTS(
+                model=os.path.join(MODELS, model),
+                lang=model,
+                quant="q4k",
+                voice=voice_name,
+            )
+            _tts_cache[key] = engine
+    return engine
+
+
+def _write_wav(path, audio, sample_rate):
+    import wave
+
+    import numpy as np
+
+    x = audio
+    if x.dtype != np.int16:
+        x = (np.clip(x, -1.0, 1.0) * 32767).astype(np.int16)
+    with wave.open(path, "wb") as fh:
+        fh.setnchannels(1)
+        fh.setsampwidth(2)
+        fh.setframerate(int(sample_rate))
+        fh.writeframes(x.tobytes())
+
+
 def synth(text, voice_key, lang, out_wav, speed="1"):
-    v = VOICES[voice_key]
     model = "en" if lang == "en" else "ar"
-    voice_path = v["voice"] if model == "ar" or voice_key == "ryan" else VOICES["ryan"]["voice"]
-    cmd = [
-        PTTS, text, "-m", os.path.join(MODELS, model), "--weights", "model.q4k.gguf",
-        "--quant", "q4k", "--lang", model, "-v", os.path.join(MODELS, voice_path), "-o", out_wav,
-    ]
+    voice_name = PY_VOICE.get(voice_key, "hasnaa3")
+    started = time.time()
     with _synth_lock:
-        started = time.time()
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-        if proc.returncode != 0:
-            log(proc.stderr[-2000:])
-            raise RuntimeError("synthesis failed")
-        log(f"synthesised {len(text)} chars in {time.time() - started:.2f}s")
+        try:
+            engine = _py_engine(model, voice_name)
+            audio = engine.synth(text)
+            _write_wav(out_wav, audio, engine.sample_rate)
+            log(f"synthesised {len(text)} chars in {time.time() - started:.2f}s (library)")
+        except Exception as exc:  # noqa: BLE001
+            log(f"library path failed ({exc}), falling back to the binary")
+            v = VOICES[voice_key]
+            voice_path = v["voice"] if model == "ar" or voice_key == "ryan" else VOICES["ryan"]["voice"]
+            cmd = [
+                PTTS, text, "-m", os.path.join(MODELS, model), "--weights", "model.q4k.gguf",
+                "--quant", "q4k", "--lang", model, "-v", os.path.join(MODELS, voice_path), "-o", out_wav,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+            if proc.returncode != 0:
+                log(proc.stderr[-2000:])
+                raise RuntimeError("synthesis failed")
+            log(f"synthesised {len(text)} chars in {time.time() - started:.2f}s (binary)")
     if speed and speed != "1":
         tmp = out_wav + ".spd.wav"
         subprocess.run([FFMPEG, "-y", "-v", "error", "-i", out_wav, "-filter:a", f"atempo={speed}", tmp], check=True)
