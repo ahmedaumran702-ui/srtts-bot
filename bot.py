@@ -606,8 +606,18 @@ _jobs = {}
 _jobs_lock = threading.Lock()
 
 
+def react(chat_id, message_id, emoji):
+    if not message_id:
+        return
+    try:
+        api("setMessageReaction", chat_id=chat_id, message_id=message_id,
+            reaction=json.dumps([{"type": "emoji", "emoji": emoji}]))
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+
+
 class Job:
-    def __init__(self, chat_id, text, voice, speed):
+    def __init__(self, chat_id, text, voice, speed, source_id=None):
         self.chat_id = chat_id
         self.text = text
         self.voice = voice
@@ -616,6 +626,7 @@ class Job:
         self.idx = 0
         self.cancelled = False
         self.started = time.time()
+        self.source_id = source_id
         self.ticker_stop = threading.Event()
         self.percent = 0
         self.dir = os.path.join(WORK, f"{chat_id}-{uuid.uuid4().hex[:12]}")
@@ -656,8 +667,8 @@ def _run_serialized(job):
         run_job(job)
 
 
-def start_job(chat_id, text, voice, speed):
-    job = Job(chat_id, text, voice, speed)
+def start_job(chat_id, text, voice, speed, source_id=None):
+    job = Job(chat_id, text, voice, speed, source_id)
     with _jobs_lock:
         _jobs[chat_id] = job
     threading.Thread(target=_run_serialized, args=(job,), daemon=True).start()
@@ -694,6 +705,7 @@ def run_job(job):
     log(f"job start: {len(job.text)} chars, {total} chunks, voice={job.voice}")
     for i, ch in enumerate(job.chunks):
         log(f"chunk {i + 1}/{total}: {len(ch)} chars, first10={ch[:10]!r}, last10={ch[-10:]!r}")
+    react(chat_id, job.source_id, "\u23f3")
     notice = send(chat_id, f"تم استلام النص ({len(job.text)} حرفًا).\nجارٍ التحويل إلى صوت {voice_label}\n"
                            f"{progress_bar(0)}")
     notice_id = (notice or {}).get("result", {}).get("message_id")
@@ -759,6 +771,7 @@ def run_job(job):
                 pass
             if sent.get("ok"):
                 set_prefs(chat_id, resume=0)
+                react(chat_id, job.source_id, "\U0001f44d")
                 _status(chat_id, notice_id, "تم إرسال الملف الصوتي.")
             else:
                 _status(chat_id, notice_id, "تعذر إرسال الملف الصوتي إلى تليجرام. أعد المحاولة بعد قليل.")
@@ -851,10 +864,13 @@ def ask_ai(question):
                 timeout=60,
             )
             data = r.json()
-            answer = data["choices"][0]["message"]["content"].strip()
-            if answer:
-                log("ai answered via groq")
-                return answer
+            if "choices" not in data:
+                log(f"groq error: status={r.status_code} body={str(data)[:400]}")
+            else:
+                answer = data["choices"][0]["message"]["content"].strip()
+                if answer:
+                    log("ai answered via groq")
+                    return answer
         except Exception:  # noqa: BLE001
             log(traceback.format_exc())
     try:
@@ -905,7 +921,7 @@ def handle_text(chat_id, text, message_id=None):
             return
         send(chat_id, answer)
         set_prefs(chat_id, last_text=answer, resume=0)
-        start_job(chat_id, answer, prefs["voice"], prefs["speed"])
+        start_job(chat_id, answer, prefs["voice"], prefs["speed"], message_id)
         return
     set_prefs(chat_id, last_text=text, resume=0)
     start_job(chat_id, text, prefs["voice"], prefs["speed"])
