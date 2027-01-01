@@ -302,24 +302,69 @@ def is_banned(user):
 
 
 # ---------------------------------------------------------------- keyboards
+def back_row():
+    return [{"text": "رجوع", "callback_data": "s:main"}]
+
+
 def main_keyboard(chat_id, owner=False):
-    """Inline menu: everything is a button, no typing needed."""
-    prefs = get_prefs(chat_id)
+    """Root menu: sections only."""
     rows = [
-        [{"text": "تحويل نص إلى صوت", "callback_data": "m:howto"},
-         {"text": "إرسال ملف للقراءة", "callback_data": "m:file"}],
-        [{"text": f"الصوت: {VOICES[prefs['voice']]['label']}", "callback_data": "m:voices"},
-         {"text": f"السرعة: {SPEEDS[prefs['speed']]}", "callback_data": "m:speed"}],
-        [{"text": "اسأل الذكاء الاصطناعي", "callback_data": "m:ai"},
-         {"text": "النموذج", "callback_data": "m:models"}],
-        [{"text": "متابعة من حيث توقفت", "callback_data": "m:resume"},
-         {"text": "إيقاف القراءة", "callback_data": "m:stop"}],
-        [{"text": "التواصل مع المطور", "callback_data": "m:dev"},
-         {"text": "عن البوت", "callback_data": "m:about"}],
+        [{"text": "التحويل إلى صوت", "callback_data": "s:conv"},
+         {"text": "الملفات", "callback_data": "s:files"}],
+        [{"text": "المحادثة مع الذكاء الاصطناعي", "callback_data": "s:ai"}],
+        [{"text": "التنزيل", "callback_data": "s:dl"},
+         {"text": "الإعدادات", "callback_data": "s:settings"}],
+        [{"text": "عن البوت", "callback_data": "m:about"}],
     ]
-    if owner:
-        rows.insert(0, [{"text": "لوحة التحكم", "callback_data": "m:panel"}])
     return {"inline_keyboard": rows}
+
+
+def section_keyboard(chat_id, section, owner=False):
+    prefs = get_prefs(chat_id)
+    if section == "conv":
+        rows = [
+            [{"text": "أرسل النص الآن", "callback_data": "m:howto"}],
+            [{"text": f"الصوت: {VOICES[prefs['voice']]['label']}", "callback_data": "m:voices"},
+             {"text": f"السرعة: {SPEEDS[prefs['speed']]}", "callback_data": "m:speed"}],
+            [{"text": "متابعة من حيث توقفت", "callback_data": "m:resume"},
+             {"text": "إيقاف القراءة", "callback_data": "m:stop"}],
+        ]
+    elif section == "files":
+        rows = [
+            [{"text": "إرسال ملف للقراءة", "callback_data": "m:file"}],
+            [{"text": "إرسال صورة لوصفها", "callback_data": "m:photohint"}],
+        ]
+    elif section == "ai":
+        rows = [
+            [{"text": "اسأل سؤالك", "callback_data": "m:ai"}],
+            [{"text": "تغيير النموذج", "callback_data": "m:models"}],
+        ]
+    elif section == "dl":
+        rows = [
+            [{"text": "تنزيل الصوت فقط", "callback_data": "m:dl:audio"}],
+            [{"text": "تنزيل الفيديو", "callback_data": "m:dl:video"}],
+        ]
+    elif section == "settings":
+        rows = [
+            [{"text": f"الصوت: {VOICES[prefs['voice']]['label']}", "callback_data": "m:voices"},
+             {"text": f"السرعة: {SPEEDS[prefs['speed']]}", "callback_data": "m:speed"}],
+            [{"text": "التواصل مع المطور", "callback_data": "m:dev"}],
+        ]
+        if owner:
+            rows.append([{"text": "لوحة التحكم", "callback_data": "m:panel"}])
+    else:
+        return main_keyboard(chat_id, owner)
+    rows.append(back_row())
+    return {"inline_keyboard": rows}
+
+
+SECTION_TITLES = {
+    "conv": "التحويل إلى صوت",
+    "files": "الملفات",
+    "ai": "المحادثة مع الذكاء الاصطناعي",
+    "dl": "التنزيل",
+    "settings": "الإعدادات",
+}
 
 
 def voice_keyboard(chat_id):
@@ -1092,6 +1137,41 @@ def send_document(chat_id, path):
         log(traceback.format_exc())
 
 
+def download_media(chat_id, url, mode, message_id=None):
+    react(chat_id, message_id, "\u23f3")
+    folder = os.path.join(WORK, f"dl-{chat_id}-{int(time.time() * 1000)}")
+    os.makedirs(folder, exist_ok=True)
+    try:
+        fmt = "bestaudio/best" if mode == "audio" else "best[filesize<45M]/best"
+        cmd = [sys.executable, "-m", "yt_dlp", "--no-warnings", "--no-playlist",
+               "-f", fmt, "-o", os.path.join(folder, "%(title).60s.%(ext)s"), url]
+        if mode == "audio":
+            cmd[4:4] = ["-x", "--audio-format", "mp3"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        files = [os.path.join(folder, f) for f in os.listdir(folder)]
+        if proc.returncode != 0 or not files:
+            err = (proc.stderr or "").strip().splitlines()
+            reason = "الموقع رفض التنزيل من السيرفر." if "Sign in to confirm" in (proc.stderr or "") else "تعذر التنزيل."
+            send(chat_id, reason + (" " + err[-1][:200] if err else ""))
+            return
+        path = max(files, key=os.path.getsize)
+        if os.path.getsize(path) > 50 * 1024 * 1024:
+            send(chat_id, "الملف أكبر من حد تليجرام وهو 50 ميجابايت.")
+            return
+        send_document(chat_id, path)
+        react(chat_id, message_id, "\U0001f44d")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+        send(chat_id, "تعذر التنزيل.")
+    finally:
+        try:
+            for f in os.listdir(folder):
+                os.remove(os.path.join(folder, f))
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
 def handle_text(chat_id, text, message_id=None):
     prefs = get_prefs(chat_id)
     text = clean_text(text)
@@ -1101,6 +1181,12 @@ def handle_text(chat_id, text, message_id=None):
         send(chat_id, f"النص طويل بعض الشيء ({len(text)} حرفًا). الحد الأقصى في المرة الواحدة {MAX_CHARS} حرفًا، "
                       "أو أرسله كملف لأقرأه كاملًا.")
         return
+    if prefs.get("dl_mode") and text.strip().startswith("http"):
+        mode = prefs.get("dl_mode")
+        set_prefs(chat_id, dl_mode=None)
+        download_media(chat_id, text.strip(), mode, message_id)
+        return
+
     if prefs.get("ai_mode"):
         set_prefs(chat_id, ai_mode=False)
         send(chat_id, "جارٍ التفكير…")
@@ -1176,6 +1262,18 @@ def handle_callback(cq):
     api("answerCallbackQuery", callback_query_id=cq["id"])
     message_id = cq["message"]["message_id"]
 
+    if data.startswith("s:"):
+        section = data.split(":", 1)[1]
+        owner = is_owner(user)
+        kb = main_keyboard(chat_id, owner) if section == "main" else section_keyboard(chat_id, section, owner)
+        title = "القائمة الرئيسية" if section == "main" else SECTION_TITLES.get(section, "القائمة")
+        try:
+            api("editMessageText", chat_id=chat_id, message_id=message_id,
+                text=title, reply_markup=json.dumps(kb, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            log(traceback.format_exc())
+        return
+
     if data.startswith("m:"):
         act = data.split(":", 1)[1]
         owner = is_owner(user)
@@ -1207,6 +1305,14 @@ def handle_callback(cq):
             return
         if act == "about":
             send(chat_id, ABOUT, markdown=True)
+            return
+        if act.startswith("dl:"):
+            mode = act.split(":", 1)[1]
+            set_prefs(chat_id, dl_mode=mode)
+            send(chat_id, "أرسل رابط الفيديو الآن.")
+            return
+        if act == "photohint":
+            send(chat_id, "أرسل الصورة نفسها من زر المشبك، وسأصفها لك كتابةً.")
             return
         if act == "models":
             send(chat_id, "اختر نموذج الذكاء الاصطناعي:", model_keyboard(chat_id))
