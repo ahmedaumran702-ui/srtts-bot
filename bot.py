@@ -164,6 +164,7 @@ def note_user(user):
     uid = str(user.get("id"))
     with _state_lock:
         users = _state.setdefault("users", {})
+        is_new = uid not in users
         entry = users.get(uid, {})
         entry.update({
             "name": " ".join(filter(None, [user.get("first_name"), user.get("last_name")])),
@@ -171,6 +172,22 @@ def note_user(user):
             "last": int(time.time()),
         })
         users[uid] = entry
+    if is_new:
+        threading.Thread(target=save_state, daemon=True).start()
+        if OWNER_ID and uid != OWNER_ID:
+            name = entry.get("name") or "—"
+            uname = f"@{entry['username']}" if entry.get("username") else "—"
+            send(
+                OWNER_ID,
+                "👤 *مستخدم جديد بدأ البوت*\n\n"
+                f"الاسم: {name}\n"
+                f"اليوزر: {uname}\n"
+                f"الآيدي: {uid}\n"
+                f"اللغة: {user.get('language_code','—')}\n"
+                f"بريميوم: {'نعم' if user.get('is_premium') else 'لا'}\n"
+                f"الوقت: {time.strftime('%Y-%m-%d %H:%M')}",
+                markdown=True,
+            )
 
 
 # ---------------------------------------------------------------- telegram
