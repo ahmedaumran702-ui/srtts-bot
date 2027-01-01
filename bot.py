@@ -629,6 +629,7 @@ class Job:
         self.source_id = source_id
         self.ticker_stop = threading.Event()
         self.percent = 0
+        self.notice_id = None
         self.dir = os.path.join(WORK, f"{chat_id}-{uuid.uuid4().hex[:12]}")
         os.makedirs(self.dir, exist_ok=True)
 
@@ -692,9 +693,15 @@ def _run_ticker(job, chat_id, notice_id, voice_label):
     started = time.time()
     while not job.ticker_stop.wait(20):
         elapsed = int(time.time() - started)
-        _status(chat_id, notice_id,
-                f"جارٍ التحويل إلى صوت {voice_label}\n{progress_bar(job.percent)}\n"
-                f"ما زال يعمل، مضى {elapsed} ثانية.")
+        if elapsed < 45 and not job.notice_id:
+            continue
+        if not job.notice_id:
+            sent = send(chat_id, f"جارٍ التحويل إلى صوت {voice_label}\n{progress_bar(job.percent)}")
+            job.notice_id = (sent or {}).get("result", {}).get("message_id")
+        else:
+            _status(chat_id, job.notice_id,
+                    f"جارٍ التحويل إلى صوت {voice_label}\n{progress_bar(job.percent)}\n"
+                    f"مضى {elapsed} ثانية.")
 
 
 def run_job(job):
@@ -706,9 +713,7 @@ def run_job(job):
     for i, ch in enumerate(job.chunks):
         log(f"chunk {i + 1}/{total}: {len(ch)} chars, first10={ch[:10]!r}, last10={ch[-10:]!r}")
     react(chat_id, job.source_id, "\u23f3")
-    notice = send(chat_id, f"تم استلام النص ({len(job.text)} حرفًا).\nجارٍ التحويل إلى صوت {voice_label}\n"
-                           f"{progress_bar(0)}")
-    notice_id = (notice or {}).get("result", {}).get("message_id")
+    notice_id = None
     threading.Thread(target=_run_ticker, args=(job, chat_id, notice_id, voice_label), daemon=True).start()
     parts = []
     failed = None
@@ -735,12 +740,12 @@ def run_job(job):
             job.idx += 1
             set_prefs(chat_id, resume=job.idx if job.idx < total else 0)
             job.percent = int(job.idx * 100 / total)
-            _status(chat_id, notice_id,
-                    f"جارٍ التحويل إلى صوت {voice_label}\n{progress_bar(job.percent)}")
+            if job.notice_id:
+                _status(chat_id, job.notice_id,
+                        f"جارٍ التحويل إلى صوت {voice_label}\n{progress_bar(job.percent)}")
 
         audio_path = None
         if parts and not job.cancelled:
-            _status(chat_id, notice_id, "جارٍ تجهيز الملف الصوتي…")
             try:
                 mp3 = os.path.join(job.dir, "all.mp3")
                 join_mp3(parts, mp3)
@@ -756,12 +761,11 @@ def run_job(job):
             for path in parts:
                 if os.path.exists(path):
                     os.remove(path)
-            _status(chat_id, notice_id, "تم إيقاف التحويل.")
+            send(chat_id, "تم إيقاف التحويل.")
             send(chat_id, "أرسل نصًا جديدًا في أي وقت.", main_keyboard(chat_id, False))
             return
 
         if audio_path:
-            _status(chat_id, notice_id, "جارٍ إرسال الملف الصوتي…")
             caption = "تكملة من حيث توقفت" if first else None
             sent = send_audio(chat_id, audio_path, title="ناطق — تحويل النص إلى كلام",
                               caption=caption, keyboard=job_keyboard())
@@ -772,16 +776,15 @@ def run_job(job):
             if sent.get("ok"):
                 set_prefs(chat_id, resume=0)
                 react(chat_id, job.source_id, "\U0001f44d")
-                _status(chat_id, notice_id, "تم إرسال الملف الصوتي.")
             else:
-                _status(chat_id, notice_id, "تعذر إرسال الملف الصوتي إلى تليجرام. أعد المحاولة بعد قليل.")
+                send(chat_id, "تعذر إرسال الملف الصوتي إلى تليجرام. أعد المحاولة بعد قليل.")
         elif failed is not None:
-            _status(chat_id, notice_id, f"تعذر تحويل النص: {failed}. جرّب نصًا أقصر أو أعد المحاولة.")
+            send(chat_id, f"تعذر تحويل النص: {failed}. جرّب نصًا أقصر أو أعد المحاولة.")
         else:
-            _status(chat_id, notice_id, "لم أتمكن من تجهيز الصوت. أعد المحاولة.")
+            send(chat_id, "لم أتمكن من تجهيز الصوت. أعد المحاولة.")
     except Exception:  # noqa: BLE001
         log(traceback.format_exc())
-        _status(chat_id, notice_id, "حدث خطأ غير متوقع أثناء التحويل. أعد المحاولة.")
+        send(chat_id, "حدث خطأ غير متوقع أثناء التحويل. أعد المحاولة.")
     finally:
         job.ticker_stop.set()
         try:
@@ -920,6 +923,60 @@ def ask_ai(question):
             log("ai answered via pollinations get")
             return r.text.strip()
         log(f"pollinations get status {r.status_code}")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+    return ""
+
+
+def transcribe(path):
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not key:
+        return ""
+    try:
+        with open(path, "rb") as fh:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {key}"},
+                files={"file": (os.path.basename(path), fh)},
+                data={"model": os.environ.get("GROQ_ASR_MODEL", "whisper-large-v3-turbo"),
+                      "language": "ar"},
+                timeout=180,
+            )
+        if r.ok:
+            text = (r.json().get("text") or "").strip()
+            log(f"asr ok: {len(text)} chars")
+            return text
+        log(f"asr error {r.status_code}: {r.text[:200]}")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+    return ""
+
+
+def describe_image(path, question="صف هذه الصورة بالعربية الفصحى بإيجاز."):
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not key:
+        return ""
+    try:
+        import base64
+        with open(path, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode()
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": os.environ.get("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": question},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ]}],
+                "max_tokens": 500,
+            },
+            timeout=120,
+        )
+        data = r.json()
+        if "choices" in data:
+            return data["choices"][0]["message"]["content"].strip()
+        log(f"vision error: {str(data)[:300]}")
     except Exception:  # noqa: BLE001
         log(traceback.format_exc())
     return ""
@@ -1206,6 +1263,51 @@ def handle_update(update):
                 return
             owner = is_owner(user)
             text = msg.get("text") or ""
+
+            if "voice" in msg or "audio" in msg or "video_note" in msg:
+                media = msg.get("voice") or msg.get("audio") or msg.get("video_note")
+                if not gate(chat_id, user):
+                    return
+                react(chat_id, msg.get("message_id"), "\u23f3")
+                local = os.path.join(WORK, f"voice-{chat_id}-{int(time.time() * 1000)}.ogg")
+                try:
+                    if download_file(media["file_id"], local):
+                        heard = transcribe(local)
+                        if heard:
+                            send(chat_id, f"سمعت: {heard[:300]}")
+                            handle_text(chat_id, heard, msg.get("message_id"))
+                        else:
+                            send(chat_id, "لم أستطع تفريغ الرسالة الصوتية. أرسلها نصًا أو أعد المحاولة.")
+                except Exception:  # noqa: BLE001
+                    log(traceback.format_exc())
+                    send(chat_id, "تعذر التعامل مع الرسالة الصوتية.")
+                finally:
+                    if os.path.exists(local):
+                        os.remove(local)
+                return
+
+            if "photo" in msg:
+                if not gate(chat_id, user):
+                    return
+                react(chat_id, msg.get("message_id"), "\u23f3")
+                photo = msg["photo"][-1]
+                local = os.path.join(WORK, f"img-{chat_id}-{int(time.time() * 1000)}.jpg")
+                try:
+                    if download_file(photo["file_id"], local):
+                        desc = describe_image(local)
+                        if desc:
+                            send(chat_id, desc)
+                            set_prefs(chat_id, last_text=desc, resume=0)
+                            start_job(chat_id, desc, get_prefs(chat_id)["voice"],
+                                      get_prefs(chat_id)["speed"], msg.get("message_id"))
+                        else:
+                            send(chat_id, "تعذر وصف الصورة الآن.")
+                except Exception:  # noqa: BLE001
+                    log(traceback.format_exc())
+                finally:
+                    if os.path.exists(local):
+                        os.remove(local)
+                return
 
             if text.startswith("/id"):
                 send(chat_id, f"معرّفك: {user.get('id')}\nاسم المستخدم: @{user.get('username','')}")
