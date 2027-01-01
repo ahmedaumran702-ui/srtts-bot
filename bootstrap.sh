@@ -25,6 +25,8 @@ python3 -m pip --version || true
 pip_try requests || echo "[bootstrap] requests FAILED"
 pip_try pypdf || echo "[bootstrap] pypdf FAILED"
 pip_try python-docx || echo "[bootstrap] python-docx FAILED"
+pip_try ptts || echo "[bootstrap] ptts wheel FAILED"
+pip_try numpy || echo "[bootstrap] numpy FAILED"
 if command -v ffmpeg >/dev/null 2>&1; then
   echo "[bootstrap] system ffmpeg found: $(command -v ffmpeg)"
 else
@@ -75,6 +77,22 @@ echo "[bootstrap] flags: $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2 | tr ' 
 echo "[bootstrap] ptts exit: $?"
 command -v ffmpeg || echo "[bootstrap] no system ffmpeg"
 python3 -c "import imageio_ffmpeg; print('[bootstrap] imageio ffmpeg:', imageio_ffmpeg.get_ffmpeg_exe())" 2>&1 | tail -1
+
+if [ -s "$BASE/models/en/voices/ryan.safetensors" ] && [ ! -s "$BASE/models/ar/voices/ryan.safetensors" ]; then
+  cp "$BASE/models/en/voices/ryan.safetensors" "$BASE/models/ar/voices/ryan.safetensors"
+fi
+
+python3 - <<'PYEOF'
+import os
+try:
+    import ptts
+    print("[bootstrap] ptts wheel:", ptts.build_info())
+    t = ptts.TTS(model=os.path.join(os.getcwd(), "models", "ar"), lang="ar", quant="q4k", voice="hasnaa3")
+    a = t.synth("اختبار سريع")
+    print("[bootstrap] wheel synth OK, samples:", len(a), "sr:", t.sample_rate)
+except Exception as exc:
+    print("[bootstrap] wheel synth FAILED:", repr(exc)[:300])
+PYEOF
 
 echo "[bootstrap] starting"
 exec python3 "$BASE/bot.py"
