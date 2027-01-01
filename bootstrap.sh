@@ -68,7 +68,9 @@ missing = [m for m in ("requests", "pypdf", "docx") if not importlib.util.find_s
 print("[bootstrap] missing modules:", missing or "none")
 PY
 
-echo "[bootstrap] arch: $(uname -m), avx: $(grep -c ' avx ' /proc/cpuinfo 2>/dev/null)"
+echo "[bootstrap] arch: $(uname -m)"
+echo "[bootstrap] cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+echo "[bootstrap] flags: $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2 | tr ' ' '\n' | grep -E '^(avx|avx2|avx512f|f16c|fma|bmi1|bmi2|sse4_1|sse4_2|popcnt)$' | sort | tr '\n' ' ')"
 "$BASE/bin/ptts" --version 2>&1 | head -5
 echo "[bootstrap] ptts exit: $?"
 command -v ffmpeg || echo "[bootstrap] no system ffmpeg"
