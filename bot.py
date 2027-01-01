@@ -303,16 +303,22 @@ def is_banned(user):
 
 # ---------------------------------------------------------------- keyboards
 def main_keyboard(chat_id, owner=False):
+    """Inline menu: everything is a button, no typing needed."""
     prefs = get_prefs(chat_id)
     rows = [
-        [{"text": f"الصوت: {VOICES[prefs['voice']]['label']}"}, {"text": f"السرعة: {SPEEDS[prefs['speed']]}"}],
-        [{"text": "إرسال ملف للقراءة"}, {"text": "متابعة من حيث توقفت"}],
-        [{"text": "إيقاف القراءة"}, {"text": "التواصل مع المطور"}],
-        [{"text": "عن البوت"}],
+        [{"text": "تحويل نص إلى صوت", "callback_data": "m:howto"},
+         {"text": "إرسال ملف للقراءة", "callback_data": "m:file"}],
+        [{"text": f"الصوت: {VOICES[prefs['voice']]['label']}", "callback_data": "m:voices"},
+         {"text": f"السرعة: {SPEEDS[prefs['speed']]}", "callback_data": "m:speed"}],
+        [{"text": "اسأل الذكاء الاصطناعي", "callback_data": "m:ai"}],
+        [{"text": "متابعة من حيث توقفت", "callback_data": "m:resume"},
+         {"text": "إيقاف القراءة", "callback_data": "m:stop"}],
+        [{"text": "التواصل مع المطور", "callback_data": "m:dev"},
+         {"text": "عن البوت", "callback_data": "m:about"}],
     ]
     if owner:
-        rows.insert(0, [{"text": "لوحة التحكم"}])
-    return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
+        rows.insert(0, [{"text": "لوحة التحكم", "callback_data": "m:panel"}])
+    return {"inline_keyboard": rows}
 
 
 def voice_keyboard(chat_id):
@@ -581,7 +587,7 @@ WELCOME = (
     "أرسل أي نص وسأحوّله إلى ملف صوتي واحد، أو أرسل ملفًا وسأقرؤه لك: "
     "PDF، أو Word (docx)، أو ملفًا نصيًا.\n\n"
     "الأصوات المتاحة: حسناء، مروان، مالك، ريان.\n"
-    "يمكنك تغيير الصوت وسرعة القراءة من الأزرار في الأسفل."
+    "كل شيء من الأزرار: الصوت، السرعة، الملف، متابعة، إيقاف، والذكاء الاصطناعي."
 )
 
 ABOUT = (
@@ -822,6 +828,46 @@ def stop_job(chat_id):
     job.cancelled = True
 
 
+AI_SYSTEM = (
+    "أنت مساعد برمجة للمكفوفين. أجب بالعربية الفصحى في أقل من 600 حرف، "
+    "بخطوات عملية وكود قصير عند الحاجة، بلا رموز تعبيرية."
+)
+
+
+def ask_ai(question):
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if key:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                    "messages": [{"role": "system", "content": AI_SYSTEM},
+                                 {"role": "user", "content": question}],
+                    "max_tokens": 700,
+                    "temperature": 0.3,
+                },
+                timeout=60,
+            )
+            data = r.json()
+            answer = data["choices"][0]["message"]["content"].strip()
+            if answer:
+                log("ai answered via groq")
+                return answer
+        except Exception:  # noqa: BLE001
+            log(traceback.format_exc())
+    try:
+        r = requests.get("https://text.pollinations.ai/" +
+                         requests.utils.quote(question + "\n\n" + AI_SYSTEM), timeout=90)
+        if r.ok and r.text.strip():
+            log("ai answered via pollinations")
+            return r.text.strip()
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+    return ""
+
+
 def handle_text(chat_id, text, message_id=None):
     prefs = get_prefs(chat_id)
     text = clean_text(text)
@@ -830,6 +876,17 @@ def handle_text(chat_id, text, message_id=None):
     if len(text) > MAX_CHARS:
         send(chat_id, f"النص طويل بعض الشيء ({len(text)} حرفًا). الحد الأقصى في المرة الواحدة {MAX_CHARS} حرفًا، "
                       "أو أرسله كملف لأقرأه كاملًا.")
+        return
+    if prefs.get("ai_mode"):
+        set_prefs(chat_id, ai_mode=False)
+        send(chat_id, "جارٍ التفكير…")
+        answer = ask_ai(text)
+        if not answer:
+            send(chat_id, "تعذر الوصول إلى خدمة الذكاء الاصطناعي الآن. أعد المحاولة بعد قليل.")
+            return
+        send(chat_id, answer)
+        set_prefs(chat_id, last_text=answer, resume=0)
+        start_job(chat_id, answer, prefs["voice"], prefs["speed"])
         return
     set_prefs(chat_id, last_text=text, resume=0)
     start_job(chat_id, text, prefs["voice"], prefs["speed"])
@@ -895,6 +952,44 @@ def handle_callback(cq):
     data = cq.get("data", "")
     api("answerCallbackQuery", callback_query_id=cq["id"])
     message_id = cq["message"]["message_id"]
+
+    if data.startswith("m:"):
+        act = data.split(":", 1)[1]
+        owner = is_owner(user)
+        if act == "panel":
+            if owner:
+                panel(chat_id)
+            return
+        if act == "voices":
+            send(chat_id, "اختر الصوت:", voice_keyboard(chat_id))
+            return
+        if act == "speed":
+            send(chat_id, "اختر سرعة القراءة:", speed_keyboard(chat_id))
+            return
+        if act == "file":
+            send(chat_id, "أرسل الملف نفسه من زر المشبك: PDF أو Word أو ملف نصي.")
+            return
+        if act == "howto":
+            send(chat_id, "أرسل النص في رسالة، أو اضغط زر المشبك وأرسل ملفًا.")
+            return
+        if act == "resume":
+            resume_job(chat_id)
+            return
+        if act == "stop":
+            stop_job(chat_id)
+            return
+        if act == "dev":
+            send(chat_id, f"*التواصل مع المطور*\n\n{DEV_NAME}\n{DEV_CONTACT}\n\n"
+                          "لأي اقتراح أو مشكلة في البوت، تواصل معي على الحساب أعلاه.", markdown=True)
+            return
+        if act == "about":
+            send(chat_id, ABOUT, markdown=True)
+            return
+        if act == "ai":
+            set_prefs(chat_id, ai_mode=True)
+            send(chat_id, "اكتب سؤالك في البرمجة وسأجيبك نصًا فورًا ثم صوتًا.")
+            return
+        return
 
     if data.startswith("j:"):
         act = data.split(":", 1)[1]
@@ -1106,6 +1201,8 @@ def handle_update(update):
                     return
 
             if text.startswith("/start"):
+                api("sendMessage", chat_id=chat_id, text="القائمة تحت الأزرار.",
+                    reply_markup=json.dumps({"remove_keyboard": True}))
                 send(chat_id, WELCOME, main_keyboard(chat_id, owner), markdown=True)
                 return
             if text.startswith("/panel"):
