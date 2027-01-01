@@ -314,7 +314,8 @@ def main_keyboard(chat_id, owner=False):
         [{"text": "المحادثة مع الذكاء الاصطناعي", "callback_data": "s:ai"}],
         [{"text": "التنزيل", "callback_data": "s:dl"},
          {"text": "الإعدادات", "callback_data": "s:settings"}],
-        [{"text": "عن البوت", "callback_data": "m:about"}],
+        [{"text": "المميزات", "callback_data": "m:features"},
+         {"text": "عن البوت", "callback_data": "m:about"}],
     ]
     return {"inline_keyboard": rows}
 
@@ -629,7 +630,7 @@ def to_ogg(wav_path, ogg_path):
 
 # ---------------------------------------------------------------- handlers
 WELCOME = (
-    "مرحبًا بك في *ناطق*.\n\n"
+    "مرحبًا بك في *ناطق* — Nateq.\n\n"
     "مساعد عربي يكتب لك ويقرأ لك: تكتب له أو ترسل له صورة أو ملفًا، "
     "فيجيبك كتابةً، ويستطيع أن يحوّل أي نص إلى ملف صوتي واحد بأحد أربعة أصوات.\n\n"
     "*ما يستطيع فعله الآن:*\n"
@@ -652,6 +653,24 @@ ABOUT = (
     "الأصوات: مالك، حسناء، مروان، ريان. ولكل صوت سرعة قراءة تختارها.\n"
     "النص الطويل يصلك كاملًا في ملف صوتي واحد.\n\n"
     "من تطوير: " + DEV_NAME
+)
+
+
+FEATURES = (
+    "*ما يستطيع ناطق فعله الآن*\n\n"
+    "• يحوّل أي نص إلى ملف صوتي واحد كامل، بلا تقسيم.\n"
+    "• أربعة أصوات عربية: مالك، حسناء، مروان، ريان.\n"
+    "• سرعة قراءة تختارها لكل صوت.\n"
+    "• يقرأ ملفات PDF وWord والملفات النصية.\n"
+    "• النص الطويل يصلك كاملًا في ملف صوتي واحد.\n"
+    "• يجيب عن أي سؤال كتابةً.\n"
+    "• يقرأ لك الجواب بصوته بضغطة زر.\n"
+    "• تختار نموذج الذكاء الاصطناعي من داخل قسم المحادثة.\n"
+    "• يصف أي صورة ترسلها بالعربية.\n"
+    "• ينزّل الصوت من روابط الفيديو.\n"
+    "• يعمل كله من الأزرار، بلا أوامر ولا كتابة معقّدة.\n\n"
+    "ملاحظة صادقة: بعض روابط يوتيوب ترفض التنزيل من السيرفر، وجرّب رابطًا آخر.\n"
+    "والصور التي يصفها هي الصور التي ترسلها كصورة، لا كملف."
 )
 
 
@@ -1456,6 +1475,15 @@ def handle_callback(cq):
     api("answerCallbackQuery", callback_query_id=cq["id"])
     message_id = cq["message"]["message_id"]
 
+    if data == "m:features":
+        try:
+            api("editMessageText", chat_id=chat_id, message_id=message_id,
+                text=FEATURES, parse_mode="Markdown",
+                reply_markup=json.dumps({"inline_keyboard": [back_row()]}, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            send(chat_id, FEATURES, {"inline_keyboard": [back_row()]}, markdown=True)
+        return
+
     if data.startswith("s:"):
         section = data.split(":", 1)[1]
         set_prefs(chat_id, section=None if section == "main" else section)
@@ -1779,6 +1807,43 @@ def handle_update(update):
                     if os.path.exists(tmp):
                         os.remove(tmp)
                 return
+            if text.startswith("/attest") and owner:
+                phrase = "هذه رسالة صوتية للاختبار، اسمي ناطق."
+                wav = os.path.join(WORK, f"at-{int(time.time()*1000)}.wav")
+                ogg = wav[:-4] + ".ogg"
+                local = os.path.join(WORK, f"atd-{int(time.time()*1000)}.ogg")
+                try:
+                    synth(phrase, "hasnaa", "ar", wav, "1")
+                    proc = subprocess.run(["ffmpeg", "-y", "-i", wav, "-c:a", "libopus",
+                                           "-b:a", "32k", "-ar", "48000", ogg],
+                                          capture_output=True, timeout=180)
+                    if not os.path.exists(ogg):
+                        send(chat_id, f"ffmpeg فشل: {(proc.stderr or b'')[-200:]}")
+                        return
+                    with open(ogg, "rb") as fh:
+                        up = api("sendVoice", files={"voice": ("test.ogg", fh, "audio/ogg")},
+                                 chat_id=chat_id, caption="اختبار التفريغ")
+                    voice = (up.get("result") or {}).get("voice")
+                    if not voice:
+                        send(chat_id, f"sendVoice فشل: {str(up)[:300]}")
+                        return
+                    got = download_file(voice["file_id"], local)
+                    size = os.path.getsize(local) if got and os.path.exists(local) else 0
+                    send(chat_id, f"تنزيل الرسالة الصوتية: {'نجح' if got else 'فشل'} | {size} بايت")
+                    if not got:
+                        return
+                    heard = transcribe(local)
+                    if heard:
+                        send(chat_id, f"التفريغ نجح: {heard[:300]}")
+                    else:
+                        send(chat_id, f"التفريغ فشل: {_ASR_ERR['msg'][:400]}")
+                except Exception as exc:  # noqa: BLE001
+                    send(chat_id, f"استثناء: {exc}")
+                finally:
+                    for p in (wav, ogg, local):
+                        if os.path.exists(p):
+                            os.remove(p)
+                return
             if text.startswith("/dtest") and owner:
                 url = (text[6:].strip()
                        or "https://raw.githubusercontent.com/ahmedaumran702-ui/srtts-bot/main/test/sample-ar.pdf")
@@ -1915,6 +1980,9 @@ def handle_update(update):
             if text in ("لوحة التحكم",):
                 if owner:
                     panel(chat_id)
+                return
+            if text in ("المميزات", "/features"):
+                send(chat_id, FEATURES, {"inline_keyboard": [back_row()]}, markdown=True)
                 return
             if text in ("عن البوت", "/about", "/help"):
                 send(chat_id, ABOUT, main_keyboard(chat_id, owner), markdown=True)
