@@ -1187,7 +1187,7 @@ def handle_text(chat_id, text, message_id=None):
         download_media(chat_id, text.strip(), mode, message_id)
         return
 
-    if prefs.get("ai_mode"):
+    if prefs.get("section") == "ai" or prefs.get("ai_mode"):
         set_prefs(chat_id, ai_mode=False)
         send(chat_id, "جارٍ التفكير…")
         answer = ask_ai(text, chat_id)
@@ -1264,6 +1264,7 @@ def handle_callback(cq):
 
     if data.startswith("s:"):
         section = data.split(":", 1)[1]
+        set_prefs(chat_id, section=None if section == "main" else section)
         owner = is_owner(user)
         kb = main_keyboard(chat_id, owner) if section == "main" else section_keyboard(chat_id, section, owner)
         title = "القائمة الرئيسية" if section == "main" else SECTION_TITLES.get(section, "القائمة")
@@ -1324,7 +1325,7 @@ def handle_callback(cq):
                 send(chat_id, f"تم اختيار النموذج: {AI_MODELS[key]['label']}.", main_keyboard(chat_id, owner))
             return
         if act == "ai":
-            set_prefs(chat_id, ai_mode=True)
+            set_prefs(chat_id, ai_mode=True, section="ai")
             send(chat_id, "اكتب سؤالك، أي سؤال، وسأجيبك كتابةً.")
             return
         return
