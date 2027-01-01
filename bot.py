@@ -50,8 +50,8 @@ SECRET = os.environ.get("WEBHOOK_SECRET", "srtts").strip() or "srtts"
 OWNER_ID = os.environ.get("OWNER_ID", "").strip()
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "").strip().lstrip("@")
 MAX_CHARS = int(os.environ.get("MAX_CHARS", "6000"))
-CHUNK_CHARS = int(os.environ.get("CHUNK_CHARS", "450"))
-MAX_PARTS = int(os.environ.get("MAX_PARTS", "12"))
+CHUNK_CHARS = max(900, int(os.environ.get("CHUNK_CHARS", "1200")))
+MAX_PARTS = int(os.environ.get("MAX_PARTS", "20"))
 DEV_NAME = os.environ.get("DEV_NAME", "أحمد وائل عمران 01")
 DEV_CONTACT = os.environ.get("DEV_CONTACT", "@AhmedWaelOmran01")
 
@@ -601,6 +601,7 @@ class Job:
         self.idx = 0
         self.cancelled = False
         self.started = time.time()
+        self.ticker_stop = threading.Event()
 
 
 def job_keyboard():
@@ -622,85 +623,105 @@ def start_job(chat_id, text, voice, speed):
         running = _jobs.get(chat_id)
         _jobs[chat_id] = job
     if running and not running.cancelled:
-        send(chat_id, "هناك قراءة جارية الآن، وسأبدأ ما أرسلته بعدها. أرسل /stop لإيقاف القراءة الحالية.")
+        send(chat_id, "جارٍ تحويل النص السابق، وسأبدأ نصك بعد انتهائه.")
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
     return job
 
 
+def _status(chat_id, message_id, text):
+    if message_id:
+        edit(chat_id, message_id, text)
+    else:
+        send(chat_id, text)
+
+
+def _run_ticker(job, chat_id, notice_id, voice_label):
+    started = time.time()
+    while not job.ticker_stop.wait(20):
+        elapsed = int(time.time() - started)
+        _status(chat_id, notice_id, f"جارٍ التحويل إلى صوت {voice_label}… ما زال يعمل، مضى {elapsed} ثانية.")
+
+
 def run_job(job):
     chat_id = job.chat_id
-    total = len(job.chunks)
+    total = max(1, len(job.chunks))
     first = job.idx
-    notice = send(chat_id, f"جارٍ تجهيز الصوت بصوت {VOICES[job.voice]['label']}…")
+    voice_label = VOICES[job.voice]["label"]
+    notice = send(chat_id, f"تم استلام النص. جارٍ التحويل إلى صوت {voice_label}…")
     notice_id = (notice or {}).get("result", {}).get("message_id")
+    threading.Thread(target=_run_ticker, args=(job, chat_id, notice_id, voice_label), daemon=True).start()
     parts = []
     failed = None
-    while job.idx < total:
+    try:
+        while job.idx < total:
+            if job.cancelled:
+                break
+            chunk = job.chunks[job.idx]
+            lang = "en" if not is_arabic(chunk) else "ar"
+            base = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{job.idx}")
+            wav = base + ".wav"
+            try:
+                synth(chunk, job.voice, lang, wav, job.speed)
+                parts.append(wav)
+            except Exception as exc:  # noqa: BLE001
+                log(traceback.format_exc())
+                failed = exc
+                break
+            job.idx += 1
+            set_prefs(chat_id, resume=job.idx if job.idx < total else 0)
+            percent = int(job.idx * 100 / total)
+            _status(chat_id, notice_id, f"جارٍ التحويل إلى صوت {voice_label}… {percent}%")
+
+        audio_path = None
+        if parts and not job.cancelled:
+            _status(chat_id, notice_id, "جارٍ تجهيز الملف الصوتي…")
+            try:
+                joined = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-all.wav")
+                mp3 = joined[:-4] + ".mp3"
+                if len(parts) == 1:
+                    os.replace(parts[0], joined)
+                else:
+                    concat_wavs(parts, joined)
+                to_mp3(joined, mp3)
+                audio_path = mp3
+                for path in parts + [joined]:
+                    if os.path.exists(path) and path != mp3:
+                        os.remove(path)
+            except Exception as exc:  # noqa: BLE001
+                log(traceback.format_exc())
+                failed = failed or exc
+
         if job.cancelled:
-            break
-        chunk = job.chunks[job.idx]
-        lang = "en" if not is_arabic(chunk) else "ar"
-        base = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{job.idx}")
-        wav = base + ".wav"
-        try:
-            synth(chunk, job.voice, lang, wav, job.speed)
-            parts.append(wav)
-        except Exception as exc:  # noqa: BLE001
-            log(traceback.format_exc())
-            failed = exc
-            break
-        job.idx += 1
-        set_prefs(chat_id, resume=job.idx)
-        if notice_id and total > 1:
-            edit(chat_id, notice_id, f"جارٍ تجهيز الصوت بصوت {VOICES[job.voice]['label']}… "
-                                     f"({job.idx} من {total})")
-
-    audio_path = None
-    if parts and not job.cancelled:
-        try:
-            joined = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-all.wav")
-            mp3 = joined[:-4] + ".mp3"
-            if len(parts) == 1:
-                os.replace(parts[0], joined)
-            else:
-                concat_wavs(parts, joined)
-            to_mp3(joined, mp3)
-            audio_path = mp3
-            for path in parts + [joined]:
-                if os.path.exists(path) and path != mp3:
+            for path in parts:
+                if os.path.exists(path):
                     os.remove(path)
-        except Exception as exc:  # noqa: BLE001
-            log(traceback.format_exc())
-            failed = failed or exc
+            _status(chat_id, notice_id, "تم إيقاف التحويل.")
+            send(chat_id, "أرسل نصًا جديدًا في أي وقت.", main_keyboard(chat_id, False))
+            return
 
-    if notice_id:
-        api("deleteMessage", chat_id=chat_id, message_id=notice_id)
-
-    if job.cancelled:
-        for path in parts:
-            if os.path.exists(path):
-                os.remove(path)
-        send(chat_id, "تم إيقاف القراءة.", main_keyboard(chat_id, False))
-        return
-
-    if audio_path:
-        size = os.path.getsize(audio_path)
-        caption = None
-        if first:
-            caption = f"تكملة من الجزء {first + 1} من {total}"
-        title = "ناطق — تحويل النص إلى كلام"
-        sent = send_audio(chat_id, audio_path, title=title, caption=caption, keyboard=job_keyboard())
-        if not sent.get("ok"):
-            send(chat_id, "تعذر إرسال الملف الصوتي. أعد المحاولة بعد قليل.")
-        if size >= 50 * 1024 * 1024:
-            send(chat_id, "الملف تجاوز حد تليجرام، لذلك أُرسل على أجزاء.")
-        os.remove(audio_path)
-        if not first:
-            set_prefs(chat_id, resume=0)
-    elif failed is not None:
-        send(chat_id, f"حدث خطأ أثناء تجهيز الصوت: {failed}")
-    else:
-        send(chat_id, "لم أستطع تجهيز الصوت. أعد المحاولة.")
+        if audio_path:
+            _status(chat_id, notice_id, "جارٍ إرسال الملف الصوتي…")
+            caption = "تكملة من حيث توقفت" if first else None
+            sent = send_audio(chat_id, audio_path, title="ناطق — تحويل النص إلى كلام",
+                              caption=caption, keyboard=job_keyboard())
+            try:
+                os.remove(audio_path)
+            except OSError:
+                pass
+            if sent.get("ok"):
+                set_prefs(chat_id, resume=0)
+                _status(chat_id, notice_id, "تم إرسال الملف الصوتي.")
+            else:
+                _status(chat_id, notice_id, "تعذر إرسال الملف الصوتي إلى تليجرام. أعد المحاولة بعد قليل.")
+        elif failed is not None:
+            _status(chat_id, notice_id, f"تعذر تحويل النص: {failed}. جرّب نصًا أقصر أو أعد المحاولة.")
+        else:
+            _status(chat_id, notice_id, "لم أتمكن من تجهيز الصوت. أعد المحاولة.")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+        _status(chat_id, notice_id, "حدث خطأ غير متوقع أثناء التحويل. أعد المحاولة.")
+    finally:
+        job.ticker_stop.set()
 
 
 def resume_job(chat_id):
@@ -712,12 +733,12 @@ def resume_job(chat_id):
     start = int(prefs.get("resume") or 0)
     job = Job(chat_id, text, prefs["voice"], prefs["speed"])
     if start >= len(job.chunks):
-        send(chat_id, "تم الانتهاء من هذا النص بالكامل. أرسل نصًا جديدًا.")
+        send(chat_id, "تم تحويل هذا النص بالكامل. أرسل نصًا جديدًا.")
         return
     job.idx = start
     with _jobs_lock:
         _jobs[chat_id] = job
-    send(chat_id, f"أتابع من الجزء {start + 1} من {len(job.chunks)}.")
+    send(chat_id, "أتابع من حيث توقفت.")
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
 
 
