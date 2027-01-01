@@ -225,7 +225,7 @@ def edit(chat_id, message_id, text, keyboard=None):
     return api("editMessageText", **params)
 
 
-def send_voice(chat_id, path, caption=None, duration=None):
+def send_voice(chat_id, path, caption=None, duration=None, keyboard=None):
     with open(path, "rb") as fh:
         files = {"voice": ("voice.ogg", fh, "audio/ogg")}
         params = {"chat_id": chat_id}
@@ -233,6 +233,8 @@ def send_voice(chat_id, path, caption=None, duration=None):
             params["caption"] = caption[:1000]
         if duration:
             params["duration"] = int(duration)
+        if keyboard:
+            params["reply_markup"] = json.dumps(keyboard, ensure_ascii=False)
         return api("sendVoice", files=files, http_timeout=180, **params)
 
 
@@ -271,7 +273,8 @@ def main_keyboard(chat_id, owner=False):
     prefs = get_prefs(chat_id)
     rows = [
         [{"text": f"🎙️ الصوت: {VOICES[prefs['voice']]['label']}"}, {"text": f"⚡ السرعة: {SPEEDS[prefs['speed']]}"}],
-        [{"text": "📄 ابعت ملف وأنا أقراه"}, {"text": "👨‍💻 تواصل مع المطور"}],
+        [{"text": "📄 ابعت ملف وأنا أقراه"}, {"text": "▶️ كمّل من حيث وقفت"}],
+        [{"text": "⏹️ إيقاف"}, {"text": "👨‍💻 تواصل مع المطور"}],
         [{"text": "ℹ️ عن البوت"}],
     ]
     if owner:
@@ -484,6 +487,134 @@ ABOUT = (
 )
 
 
+
+# ---------------------------------------------------------------- reading jobs
+_jobs = {}
+_jobs_lock = threading.Lock()
+
+
+class Job:
+    def __init__(self, chat_id, text, voice, speed):
+        self.chat_id = chat_id
+        self.text = text
+        self.voice = voice
+        self.speed = speed
+        self.chunks = chunk_text(text)[:MAX_PARTS]
+        self.idx = 0
+        self.cancelled = False
+        self.started = time.time()
+
+
+def job_keyboard():
+    return {"inline_keyboard": [[
+        {"text": "🔁 أعِد", "callback_data": "j:repeat"},
+        {"text": "🎙️ غيّر الصوت", "callback_data": "j:voice"},
+        {"text": "⏹️ إيقاف", "callback_data": "j:stop"},
+    ]]}
+
+
+def current_job(chat_id):
+    with _jobs_lock:
+        return _jobs.get(chat_id)
+
+
+def start_job(chat_id, text, voice, speed):
+    job = Job(chat_id, text, voice, speed)
+    with _jobs_lock:
+        running = _jobs.get(chat_id)
+        _jobs[chat_id] = job
+    if running and not running.cancelled:
+        send(chat_id, "في قراءة شغالة دلوقتي، هبدأ اللي بعتها بعدها. /stop لو عايز توقف الحالية.")
+    threading.Thread(target=run_job, args=(job,), daemon=True).start()
+    return job
+
+
+def run_job(job):
+    chat_id = job.chat_id
+    total = len(job.chunks)
+    notice = send(chat_id, f"بجهّز الصوت بصوت {VOICES[job.voice]['label']}" + (f" ({total} أجزاء)" if total > 1 else "") + "…")
+    notice_id = (notice or {}).get("result", {}).get("message_id")
+    sent_any = False
+    while job.idx < total:
+        if job.cancelled:
+            break
+        chunk = job.chunks[job.idx]
+        lang = "en" if not is_arabic(chunk) else "ar"
+        base = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{job.idx}")
+        wav, ogg = base + ".wav", base + ".ogg"
+        try:
+            synth(chunk, job.voice, lang, wav, job.speed)
+            to_ogg(wav, ogg)
+            caption = f"الجزء {job.idx + 1} من {total}" if total > 1 else None
+            send_voice(chat_id, ogg, caption=caption, keyboard=job_keyboard())
+            sent_any = True
+        except Exception as exc:  # noqa: BLE001
+            log(traceback.format_exc())
+            send(chat_id, f"حصلت مشكلة في الجزء {job.idx + 1}: {exc}")
+            break
+        finally:
+            for path in (wav, ogg):
+                if os.path.exists(path):
+                    os.remove(path)
+        job.idx += 1
+        if job.idx < total and not job.cancelled:
+            set_prefs(chat_id, resume=job.idx)
+    if notice_id:
+        api("deleteMessage", chat_id=chat_id, message_id=notice_id)
+    if job.cancelled:
+        send(chat_id, "وقفت القراءة.", main_keyboard(chat_id, False))
+    elif sent_any and job.idx >= total and total > 1:
+        send(chat_id, "خلصت الملف كله.", main_keyboard(chat_id, False))
+
+
+def resume_job(chat_id):
+    prefs = get_prefs(chat_id)
+    text = prefs.get("last_text")
+    if not text:
+        send(chat_id, "مفيش حاجة محفوظة أكملها. ابعت نص أو ملف الأول.")
+        return
+    start = int(prefs.get("resume") or 0)
+    job = Job(chat_id, text, prefs["voice"], prefs["speed"])
+    if start >= len(job.chunks):
+        send(chat_id, "خلصت النص ده كله. ابعت نص جديد.")
+        return
+    job.idx = start
+    with _jobs_lock:
+        _jobs[chat_id] = job
+    send(chat_id, f"بكمل من الجزء {start + 1} من {len(job.chunks)}.")
+    threading.Thread(target=run_job, args=(job,), daemon=True).start()
+
+
+def repeat_last(chat_id):
+    job = current_job(chat_id)
+    if not job or job.idx == 0:
+        send(chat_id, "مفيش مقطع أكرره.")
+        return
+    idx = max(0, job.idx - 1)
+    chunk = job.chunks[idx]
+    lang = "en" if not is_arabic(chunk) else "ar"
+    base = os.path.join(WORK, f"{chat_id}-rep-{int(time.time() * 1000)}")
+    wav, ogg = base + ".wav", base + ".ogg"
+    try:
+        synth(chunk, job.voice, lang, wav, job.speed)
+        to_ogg(wav, ogg)
+        send_voice(chat_id, ogg, caption=f"إعادة الجزء {idx + 1} من {len(job.chunks)}")
+    except Exception as exc:  # noqa: BLE001
+        send(chat_id, f"مش قادر أعيد: {exc}")
+    finally:
+        for path in (wav, ogg):
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def stop_job(chat_id):
+    job = current_job(chat_id)
+    if not job:
+        send(chat_id, "مفيش قراءة شغالة.")
+        return
+    job.cancelled = True
+
+
 def handle_text(chat_id, text, message_id=None):
     prefs = get_prefs(chat_id)
     text = clean_text(text)
@@ -491,34 +622,10 @@ def handle_text(chat_id, text, message_id=None):
         return
     if len(text) > MAX_CHARS:
         send(chat_id, f"النص طويل شوية ({len(text)} حرف). أقصى حد في المرة {MAX_CHARS} حرف، "
-                      "أو ابعته كملف وأنا أقرأه كله.", main_keyboard(chat_id, is_owner({"id": chat_id})))
+                      "أو ابعته كملف وأنا أقرأه كله.")
         return
-    chunks = chunk_text(text)[:MAX_PARTS]
-    notice = send(chat_id, f"بجهّز الصوت بصوت {VOICES[prefs['voice']]['label']}…")
-    notice_id = (notice or {}).get("result", {}).get("message_id")
-    try:
-        for idx, chunk in enumerate(chunks, 1):
-            lang = "en" if not is_arabic(chunk) else "ar"
-            base = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{idx}")
-            wav, ogg = base + ".wav", base + ".ogg"
-            try:
-                synth(chunk, prefs["voice"], lang, wav, prefs["speed"])
-                to_ogg(wav, ogg)
-                caption = f"الجزء {idx} من {len(chunks)}" if len(chunks) > 1 else None
-                send_voice(chat_id, ogg, caption=caption)
-            finally:
-                for p in (wav, ogg):
-                    if os.path.exists(p):
-                        os.remove(p)
-        if notice_id:
-            api("deleteMessage", chat_id=chat_id, message_id=notice_id)
-    except Exception as exc:  # noqa: BLE001
-        log(traceback.format_exc())
-        msg = f"حصلت مشكلة وأنا بحوّل النص لصوت: {exc}"
-        if notice_id:
-            edit(chat_id, notice_id, msg)
-        else:
-            send(chat_id, msg)
+    set_prefs(chat_id, last_text=text, resume=0)
+    start_job(chat_id, text, prefs["voice"], prefs["speed"])
 
 
 def handle_document(chat_id, doc, user):
@@ -576,6 +683,16 @@ def handle_callback(cq):
     api("answerCallbackQuery", callback_query_id=cq["id"])
     message_id = cq["message"]["message_id"]
 
+    if data.startswith("j:"):
+        act = data.split(":", 1)[1]
+        if act == "repeat":
+            repeat_last(chat_id)
+        elif act == "stop":
+            stop_job(chat_id)
+        elif act == "voice":
+            send(chat_id, "اختار الصوت اللي تحب أقرأ بيه:", voice_keyboard(chat_id))
+        return
+
     if data == "chk":
         if gate(chat_id, user):
             send(chat_id, "تمام، اشتراكك مؤكد. ابعتلي النص أو الملف.", main_keyboard(chat_id, is_owner(user)))
@@ -585,6 +702,9 @@ def handle_callback(cq):
         key = data.split(":", 1)[1]
         if key in VOICES:
             set_prefs(chat_id, voice=key)
+            job = current_job(chat_id)
+            if job:
+                job.voice = key
             send(chat_id, f"الصوت بقى {VOICES[key]['label']}.", main_keyboard(chat_id, is_owner(user)))
         return
 
@@ -779,6 +899,12 @@ def handle_update(update):
                 return
             if text.startswith("📄"):
                 send(chat_id, "ابعتلي الملف نفسه وأنا أقرأه لك: PDF أو docx أو نص.")
+                return
+            if text.startswith("▶️") or text == "/continue":
+                resume_job(chat_id)
+                return
+            if text.startswith("⏹️") or text == "/stop":
+                stop_job(chat_id)
                 return
             if text.startswith("/"):
                 send(chat_id, WELCOME, main_keyboard(chat_id, owner), markdown=True)
