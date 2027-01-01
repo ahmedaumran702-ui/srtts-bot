@@ -1049,16 +1049,16 @@ def handle_update(update):
                 send(chat_id, f"*التواصل مع المطور*\n\n{DEV_NAME}\n{DEV_CONTACT}\n\n"
                               "لأي اقتراح أو مشكلة في البوت، تواصل معي على الحساب أعلاه.", markdown=True)
                 return
-            if text.startswith("الصوت"):
+            if text.startswith("الصوت") or text.startswith("/voices"):
                 send(chat_id, "اختر الصوت:", voice_keyboard(chat_id))
                 return
-            if text.startswith("السرعة"):
+            if text.startswith("السرعة") or text.startswith("/speed"):
                 send(chat_id, "اختر سرعة القراءة:", speed_keyboard(chat_id))
                 return
-            if text.startswith("إرسال ملف"):
+            if text.startswith("إرسال ملف") or text.startswith("/file"):
                 send(chat_id, "أرسل الملف نفسه لأقرأه لك: PDF أو docx أو نص.")
                 return
-            if text.startswith("متابعة") or text == "/continue":
+            if text.startswith("متابعة") or text in ("/continue", "/resume"):
                 resume_job(chat_id)
                 return
             if text.startswith("إيقاف") or text == "/stop":
@@ -1079,7 +1079,33 @@ def handle_update(update):
 
 
 # ---------------------------------------------------------------- transports
+
+COMMANDS = [
+    {"command": "start", "description": "بدء البوت والقائمة"},
+    {"command": "voices", "description": "اختيار الصوت"},
+    {"command": "speed", "description": "سرعة القراءة"},
+    {"command": "file", "description": "إرسال ملف لقراءته"},
+    {"command": "resume", "description": "متابعة من حيث توقفت"},
+    {"command": "stop", "description": "إيقاف التحويل"},
+    {"command": "dev", "description": "التواصل مع المطور"},
+    {"command": "about", "description": "عن البوت"},
+]
+
+
+def register_commands():
+    api("setMyCommands", commands=json.dumps(COMMANDS, ensure_ascii=False))
+    if OWNER_ID:
+        api("setMyCommands",
+            commands=json.dumps(COMMANDS + [{"command": "panel", "description": "لوحة التحكم"}],
+                                ensure_ascii=False),
+            scope=json.dumps({"type": "chat", "chat_id": int(OWNER_ID)}))
+
+
 def run_polling():
+    try:
+        register_commands()
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
     api("deleteWebhook", drop_pending_updates=False)
     offset = None
     log("polling")
@@ -1121,6 +1147,10 @@ class Hook(BaseHTTPRequestHandler):
 
 
 def run_webhook():
+    try:
+        register_commands()
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
     hook = f"{WEBHOOK_URL.rstrip('/')}/hook/{SECRET}"
     log(f"setWebhook {hook}: {api('setWebhook', url=hook, allowed_updates=json.dumps(['message', 'callback_query']))}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Hook).serve_forever()
