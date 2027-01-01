@@ -483,6 +483,9 @@ def _py_engine(model, voice_name):
     with _tts_lock:
         engine = _tts_cache.get(key)
         if engine is None:
+            for old_key in list(_tts_cache):
+                if old_key[0] != model:
+                    _tts_cache.pop(old_key, None)
             engine = ptts.TTS(
                 model=os.path.join(MODELS, model),
                 lang=model,
@@ -509,7 +512,7 @@ def _write_wav(path, audio, sample_rate):
 
 
 def synth(text, voice_key, lang, out_wav, speed="1"):
-    model = "en" if lang == "en" else "ar"
+    model = "en" if (voice_key == "ryan" or lang == "en") else "ar"
     voice_name = PY_VOICE.get(voice_key, "hasnaa3")
     started = time.time()
     with _synth_lock:
