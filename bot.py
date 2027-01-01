@@ -39,7 +39,7 @@ DEV_CONTACT = os.environ.get("DEV_CONTACT", "@DigitalSupportHub1")
 VOICES = {
     "hasnaa": {"label": "حسناء", "voice": "ar/voices/hasnaa3.safetensors"},
     "marwan": {"label": "مروان", "voice": "ar/voices/marwan.safetensors"},
-    "ahmed": {"label": "أحمد", "voice": "ar/voices/ahmed.safetensors"},
+    "ahmed": {"label": "مالك", "voice": "ar/voices/ahmed.safetensors"},
     "ryan": {"label": "ريان", "voice": "en/voices/ryan.safetensors"},
 }
 SPEEDS = {"0.75": "٠٫٧٥×", "1": "١×", "1.25": "١٫٢٥×", "1.5": "١٫٥×"}
@@ -179,12 +179,12 @@ def note_user(user):
             uname = f"@{entry['username']}" if entry.get("username") else "—"
             send(
                 OWNER_ID,
-                "👤 *مستخدم جديد بدأ البوت*\n\n"
+                "*مستخدم جديد بدأ البوت*\n\n"
                 f"الاسم: {name}\n"
-                f"اليوزر: {uname}\n"
-                f"الآيدي: {uid}\n"
+                f"اسم المستخدم: {uname}\n"
+                f"المعرّف: {uid}\n"
                 f"اللغة: {user.get('language_code','—')}\n"
-                f"بريميوم: {'نعم' if user.get('is_premium') else 'لا'}\n"
+                f"حساب مدفوع: {'نعم' if user.get('is_premium') else 'لا'}\n"
                 f"الوقت: {time.strftime('%Y-%m-%d %H:%M')}",
                 markdown=True,
             )
@@ -272,13 +272,13 @@ def is_banned(user):
 def main_keyboard(chat_id, owner=False):
     prefs = get_prefs(chat_id)
     rows = [
-        [{"text": f"🎙️ الصوت: {VOICES[prefs['voice']]['label']}"}, {"text": f"⚡ السرعة: {SPEEDS[prefs['speed']]}"}],
-        [{"text": "📄 ابعت ملف وأنا أقراه"}, {"text": "▶️ كمّل من حيث وقفت"}],
-        [{"text": "⏹️ إيقاف"}, {"text": "👨‍💻 تواصل مع المطور"}],
-        [{"text": "ℹ️ عن البوت"}],
+        [{"text": f"الصوت: {VOICES[prefs['voice']]['label']}"}, {"text": f"السرعة: {SPEEDS[prefs['speed']]}"}],
+        [{"text": "إرسال ملف للقراءة"}, {"text": "متابعة من حيث توقفت"}],
+        [{"text": "إيقاف القراءة"}, {"text": "التواصل مع المطور"}],
+        [{"text": "عن البوت"}],
     ]
     if owner:
-        rows.insert(0, [{"text": "⚙️ لوحة التحكم"}])
+        rows.insert(0, [{"text": "لوحة التحكم"}])
     return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
 
@@ -286,7 +286,7 @@ def voice_keyboard(chat_id):
     prefs = get_prefs(chat_id)
     rows = []
     for key, v in VOICES.items():
-        mark = "✅ " if key == prefs["voice"] else ""
+        mark = "• " if key == prefs["voice"] else ""
         rows.append([{"text": f"{mark}{v['label']}", "callback_data": f"v:{key}"}])
     return {"inline_keyboard": rows}
 
@@ -295,7 +295,7 @@ def speed_keyboard(chat_id):
     prefs = get_prefs(chat_id)
     row = []
     for key, label in SPEEDS.items():
-        mark = "✅ " if key == prefs["speed"] else ""
+        mark = "• " if key == prefs["speed"] else ""
         row.append({"text": f"{mark}{label}", "callback_data": f"s:{key}"})
     return {"inline_keyboard": [row]}
 
@@ -306,13 +306,13 @@ def panel_keyboard():
         users = len(_state.get("users", {}))
         banned = len(_state.get("banned", []))
     rows = [
-        [{"text": "➕ إضافة قناة اشتراك إجباري", "callback_data": "p:add"}],
-        [{"text": "➖ حذف قناة", "callback_data": "p:del"}],
-        [{"text": f"📊 المستخدمون: {users}", "callback_data": "p:users"}, {"text": f"🚫 المحظورون: {banned}", "callback_data": "p:bans"}],
-        [{"text": "📣 رسالة جماعية", "callback_data": "p:cast"}],
+        [{"text": "إضافة قناة اشتراك إجباري", "callback_data": "p:add"}],
+        [{"text": "حذف قناة", "callback_data": "p:del"}],
+        [{"text": f"المستخدمون: {users}", "callback_data": "p:users"}, {"text": f"المحظورون: {banned}", "callback_data": "p:bans"}],
+        [{"text": "رسالة جماعية", "callback_data": "p:cast"}],
     ]
     if channels:
-        rows.append([{"text": "القنوات: " + " ، ".join(c["title"] for c in channels), "callback_data": "p:none"}])
+        rows.append([{"text": "القنوات المضافة: " + " ، ".join(c["title"] for c in channels), "callback_data": "p:none"}])
     return {"inline_keyboard": rows}
 
 
@@ -336,9 +336,9 @@ def gate(chat_id, user, reply_to=None):
     missing = missing_channels(user.get("id"))
     if not missing:
         return True
-    rows = [[{"text": f"📢 {ch['title']}", "url": ch.get("url") or "https://t.me/"}] for ch in missing]
-    rows.append([{"text": "✅ تحققت من الاشتراك", "callback_data": "chk"}])
-    send(chat_id, "عشان تستخدم البوت، اشترك في القنوات دي الأول:", {"inline_keyboard": rows})
+    rows = [[{"text": f"{ch['title']}", "url": ch.get("url") or "https://t.me/"}] for ch in missing]
+    rows.append([{"text": "تحققت من الاشتراك", "callback_data": "chk"}])
+    send(chat_id, "لاستخدام البوت، يرجى الاشتراك في القنوات التالية أولًا:", {"inline_keyboard": rows})
     return False
 
 
@@ -516,11 +516,11 @@ def to_ogg(wav_path, ogg_path):
 
 # ---------------------------------------------------------------- handlers
 WELCOME = (
-    "أهلا بيك في *بوت تحويل النص إلى كلام*.\n\n"
-    "ابعتلي أي نص وأنا أحوّله لرسالة صوتية، أو ابعتلي ملف وأنا أقرأه لك: "
-    "PDF، وورد (docx)، أو ملف نصي.\n\n"
-    "الأصوات: حسناء، مروان، أحمد، ريان.\n"
-    "تقدر تغيّر الصوت والسرعة من الأزرار تحت."
+    "مرحبًا بك في *بوت تحويل النص إلى كلام*.\n\n"
+    "أرسل أي نص وسأحوّله إلى رسالة صوتية، أو أرسل ملفًا وسأقرؤه لك: "
+    "PDF، أو Word (docx)، أو ملفًا نصيًا.\n\n"
+    "الأصوات المتاحة: حسناء، مروان، مالك، ريان.\n"
+    "يمكنك تغيير الصوت وسرعة القراءة من الأزرار في الأسفل."
 )
 
 ABOUT = (
@@ -528,7 +528,7 @@ ABOUT = (
     "• أي نص إلى رسالة صوتية\n"
     "• ملفات PDF ووورد والنصوص\n"
     "• أربعة أصوات عربية، وسرعة قراءة قابلة للتغيير\n"
-    "• النصوص الطويلة بتتقسّم لأجزاء، وكل جزء بيوصلك لوحده\n\n"
+    "• النصوص الطويلة تُقسَّم إلى أجزاء، ويصلك كل جزء على حدة\n\n"
     "من تطوير: " + DEV_NAME
 )
 
@@ -553,9 +553,9 @@ class Job:
 
 def job_keyboard():
     return {"inline_keyboard": [[
-        {"text": "🔁 أعِد", "callback_data": "j:repeat"},
-        {"text": "🎙️ غيّر الصوت", "callback_data": "j:voice"},
-        {"text": "⏹️ إيقاف", "callback_data": "j:stop"},
+        {"text": "إعادة", "callback_data": "j:repeat"},
+        {"text": "تغيير الصوت", "callback_data": "j:voice"},
+        {"text": "إيقاف القراءة", "callback_data": "j:stop"},
     ]]}
 
 
@@ -570,7 +570,7 @@ def start_job(chat_id, text, voice, speed):
         running = _jobs.get(chat_id)
         _jobs[chat_id] = job
     if running and not running.cancelled:
-        send(chat_id, "في قراءة شغالة دلوقتي، هبدأ اللي بعتها بعدها. /stop لو عايز توقف الحالية.")
+        send(chat_id, "هناك قراءة جارية الآن، وسأبدأ ما أرسلته بعدها. أرسل /stop لإيقاف القراءة الحالية.")
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
     return job
 
@@ -596,7 +596,7 @@ def run_job(job):
             sent_any = True
         except Exception as exc:  # noqa: BLE001
             log(traceback.format_exc())
-            send(chat_id, f"حصلت مشكلة في الجزء {job.idx + 1}: {exc}")
+            send(chat_id, f"حدث خطأ في الجزء {job.idx + 1}: {exc}")
             break
         finally:
             for path in (wav, ogg):
@@ -608,33 +608,33 @@ def run_job(job):
     if notice_id:
         api("deleteMessage", chat_id=chat_id, message_id=notice_id)
     if job.cancelled:
-        send(chat_id, "وقفت القراءة.", main_keyboard(chat_id, False))
+        send(chat_id, "تم إيقاف القراءة.", main_keyboard(chat_id, False))
     elif sent_any and job.idx >= total and total > 1:
-        send(chat_id, "خلصت الملف كله.", main_keyboard(chat_id, False))
+        send(chat_id, "تم الانتهاء من الملف بالكامل.", main_keyboard(chat_id, False))
 
 
 def resume_job(chat_id):
     prefs = get_prefs(chat_id)
     text = prefs.get("last_text")
     if not text:
-        send(chat_id, "مفيش حاجة محفوظة أكملها. ابعت نص أو ملف الأول.")
+        send(chat_id, "لا يوجد نص محفوظ لمتابعته. أرسل نصًا أو ملفًا أولًا.")
         return
     start = int(prefs.get("resume") or 0)
     job = Job(chat_id, text, prefs["voice"], prefs["speed"])
     if start >= len(job.chunks):
-        send(chat_id, "خلصت النص ده كله. ابعت نص جديد.")
+        send(chat_id, "تم الانتهاء من هذا النص بالكامل. أرسل نصًا جديدًا.")
         return
     job.idx = start
     with _jobs_lock:
         _jobs[chat_id] = job
-    send(chat_id, f"بكمل من الجزء {start + 1} من {len(job.chunks)}.")
+    send(chat_id, f"أتابع من الجزء {start + 1} من {len(job.chunks)}.")
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
 
 
 def repeat_last(chat_id):
     job = current_job(chat_id)
     if not job or job.idx == 0:
-        send(chat_id, "مفيش مقطع أكرره.")
+        send(chat_id, "لا يوجد مقطع لإعادته.")
         return
     idx = max(0, job.idx - 1)
     chunk = job.chunks[idx]
@@ -646,7 +646,7 @@ def repeat_last(chat_id):
         to_ogg(wav, ogg)
         send_voice(chat_id, ogg, caption=f"إعادة الجزء {idx + 1} من {len(job.chunks)}")
     except Exception as exc:  # noqa: BLE001
-        send(chat_id, f"مش قادر أعيد: {exc}")
+        send(chat_id, f"تعذرت الإعادة: {exc}")
     finally:
         for path in (wav, ogg):
             if os.path.exists(path):
@@ -656,7 +656,7 @@ def repeat_last(chat_id):
 def stop_job(chat_id):
     job = current_job(chat_id)
     if not job:
-        send(chat_id, "مفيش قراءة شغالة.")
+        send(chat_id, "لا توجد قراءة جارية.")
         return
     job.cancelled = True
 
@@ -667,8 +667,8 @@ def handle_text(chat_id, text, message_id=None):
     if not text:
         return
     if len(text) > MAX_CHARS:
-        send(chat_id, f"النص طويل شوية ({len(text)} حرف). أقصى حد في المرة {MAX_CHARS} حرف، "
-                      "أو ابعته كملف وأنا أقرأه كله.")
+        send(chat_id, f"النص طويل بعض الشيء ({len(text)} حرفًا). الحد الأقصى في المرة الواحدة {MAX_CHARS} حرفًا، "
+                      "أو أرسله كملف لأقرأه كاملًا.")
         return
     set_prefs(chat_id, last_text=text, resume=0)
     start_job(chat_id, text, prefs["voice"], prefs["speed"])
@@ -677,13 +677,13 @@ def handle_text(chat_id, text, message_id=None):
 def handle_document(chat_id, doc, user):
     name = doc.get("file_name") or "file"
     if (doc.get("file_size") or 0) > 20 * 1024 * 1024:
-        send(chat_id, "الملف كبير جدا. أقصى حجم 20 ميجا.")
+        send(chat_id, "الملف كبير جدًا. الحد الأقصى 20 ميجابايت.")
         return
     lower = name.lower()
     if lower.endswith((".doc", ".rtf", ".odt", ".epub")):
-        send(chat_id, "الصيغة دي مش مدعومة مباشرة. حوّل الملف إلى PDF أو docx وابعته تاني.")
+        send(chat_id, "هذه الصيغة غير مدعومة مباشرة. حوّل الملف إلى PDF أو docx ثم أرسله.")
         return
-    notice = send(chat_id, f"بنزّل الملف «{name}» وبقرأه…")
+    notice = send(chat_id, f"جارٍ تنزيل الملف «{name}» وقراءته…")
     notice_id = (notice or {}).get("result", {}).get("message_id")
     local = os.path.join(WORK, f"{chat_id}-{int(time.time() * 1000)}-{re.sub(r'[^A-Za-z0-9._-]', '_', name)}")
     try:
@@ -695,14 +695,14 @@ def handle_document(chat_id, doc, user):
         text = clean_text(text)
         if len(text) < 20:
             if notice_id:
-                edit(chat_id, notice_id, "الملف مفيهوش نص أقرأه.")
+                edit(chat_id, notice_id, "لا يحتوي الملف على نص قابل للقراءة.")
             return
         if notice_id:
             api("deleteMessage", chat_id=chat_id, message_id=notice_id)
         handle_text(chat_id, text[:MAX_CHARS])
     except Exception:  # noqa: BLE001
         log(traceback.format_exc())
-        msg = "مش قادر أقرأ الملف ده. جرّب PDF أو docx أو ملف نصي."
+        msg = "لم أتمكن من قراءة هذا الملف. جرّب PDF أو docx أو ملفًا نصيًا."
         if notice_id:
             edit(chat_id, notice_id, msg)
         else:
@@ -713,8 +713,8 @@ def handle_document(chat_id, doc, user):
 
 
 def panel(chat_id, message_id=None):
-    text = ("⚙️ *لوحة التحكم*\n\n"
-            "من هنا تتحكم في البوت: قنوات الاشتراك الإجباري، المستخدمين، الحظر، والرسائل الجماعية.")
+    text = ("*لوحة التحكم*\n\n"
+            "من هنا تتحكم في البوت: قنوات الاشتراك الإجباري، والمستخدمون، والحظر، والرسائل الجماعية.")
     kb = panel_keyboard()
     if message_id:
         edit(chat_id, message_id, text, kb)
@@ -736,12 +736,12 @@ def handle_callback(cq):
         elif act == "stop":
             stop_job(chat_id)
         elif act == "voice":
-            send(chat_id, "اختار الصوت اللي تحب أقرأ بيه:", voice_keyboard(chat_id))
+            send(chat_id, "اختر الصوت الذي تريد القراءة به:", voice_keyboard(chat_id))
         return
 
     if data == "chk":
         if gate(chat_id, user):
-            send(chat_id, "تمام، اشتراكك مؤكد. ابعتلي النص أو الملف.", main_keyboard(chat_id, is_owner(user)))
+            send(chat_id, "تم تأكيد اشتراكك. أرسل النص أو الملف.", main_keyboard(chat_id, is_owner(user)))
         return
 
     if data.startswith("v:"):
@@ -751,37 +751,37 @@ def handle_callback(cq):
             job = current_job(chat_id)
             if job:
                 job.voice = key
-            send(chat_id, f"الصوت بقى {VOICES[key]['label']}.", main_keyboard(chat_id, is_owner(user)))
+            send(chat_id, f"تم تغيير الصوت إلى {VOICES[key]['label']}.", main_keyboard(chat_id, is_owner(user)))
         return
 
     if data.startswith("s:"):
         key = data.split(":", 1)[1]
         if key in SPEEDS:
             set_prefs(chat_id, speed=key)
-            send(chat_id, f"السرعة بقت {SPEEDS[key]}.", main_keyboard(chat_id, is_owner(user)))
+            send(chat_id, f"تم تغيير السرعة إلى {SPEEDS[key]}.", main_keyboard(chat_id, is_owner(user)))
         return
 
     if not data.startswith("p:"):
         return
     if not is_owner(user):
-        send(chat_id, "الأمر ده لصاحب البوت بس.")
+        send(chat_id, "هذا الأمر لصاحب البوت فقط.")
         return
 
     action = data.split(":", 1)[1]
     if action == "none":
         return
     if action == "add":
-        send(chat_id, "ابعت يوزر القناة أو رابطها أو معرّفها (مثال: @mnb2t أو https://t.me/mnb2t أو -1001234567890).")
+        send(chat_id, "أرسل معرّف القناة أو رابطها (مثال: @mnb2t أو https://t.me/mnb2t أو -1001234567890).")
         set_prefs(chat_id, pending="add_channel")
         return
     if action == "del":
         with _state_lock:
             channels = list(_state.get("channels", []))
         if not channels:
-            send(chat_id, "مفيش قنوات مضافة.")
+            send(chat_id, "لا توجد قنوات مضافة.")
             return
-        rows = [[{"text": f"🗑 {c['title']}", "callback_data": f"p:rm:{i}"}] for i, c in enumerate(channels)]
-        edit(chat_id, message_id, "اختار القناة اللي تحذفها:", {"inline_keyboard": rows})
+        rows = [[{"text": f"حذف: {c['title']}", "callback_data": f"p:rm:{i}"}] for i, c in enumerate(channels)]
+        edit(chat_id, message_id, "اختر القناة التي تريد حذفها:", {"inline_keyboard": rows})
         return
     if action.startswith("rm:"):
         idx = int(action.split(":", 1)[1])
@@ -792,14 +792,14 @@ def handle_callback(cq):
             else:
                 removed = None
         save_state()
-        send(chat_id, f"اتشالت: {removed['title']}" if removed else "مش موجودة.", main_keyboard(chat_id, True))
+        send(chat_id, f"تم حذف القناة: {removed['title']}" if removed else "غير موجودة.", main_keyboard(chat_id, True))
         return
     if action == "users":
         with _state_lock:
             users = dict(_state.get("users", {}))
         total = len(users)
         recent = sorted(users.items(), key=lambda kv: kv[1].get("last", 0), reverse=True)[:10]
-        lines = [f"👥 إجمالي المستخدمين: {total}", "", "آخر 10:"]
+        lines = [f"إجمالي المستخدمين: {total}", "", "آخر 10:"]
         for uid, info in recent:
             lines.append(f"• {info.get('name','')} @{info.get('username','')} — {uid}")
         send(chat_id, "\n".join(lines))
@@ -807,11 +807,11 @@ def handle_callback(cq):
     if action == "bans":
         with _state_lock:
             banned = list(_state.get("banned", []))
-        send(chat_id, "🚫 المحظورون:\n" + ("\n".join(banned) if banned else "لا أحد") +
+        send(chat_id, "المحظورون:\n" + ("\n".join(banned) if banned else "لا أحد") +
              "\n\nللحظر أو فك الحظر: /ban <id> أو /unban <id>")
         return
     if action == "cast":
-        send(chat_id, "ابعت الرسالة اللي تحب تبعتها لكل المستخدمين، وهتتبعت زي ما هي.")
+        send(chat_id, "أرسل الرسالة التي تريد إرسالها إلى جميع المستخدمين كما هي.")
         set_prefs(chat_id, pending="broadcast")
         return
 
@@ -836,7 +836,7 @@ def add_channel(chat_id, raw):
         raw = "@" + raw
     data = api("getChat", chat_id=raw)
     if not data.get("ok"):
-        send(chat_id, "مش لاقي القناة دي. تأكد إن البوت عضو فيها أو إن اليوزر صح.")
+        send(chat_id, "لم أجد هذه القناة. تأكد من أن البوت عضو فيها ومن صحة المعرّف.")
         return False
     result = data["result"]
     title = result.get("title") or raw
@@ -850,7 +850,7 @@ def add_channel(chat_id, raw):
             return False
         channels.append(entry)
     save_state()
-    send(chat_id, f"✅ اتضافت قناة الاشتراك الإجباري: {title}", main_keyboard(chat_id, True))
+    send(chat_id, f"تمت إضافة قناة الاشتراك الإجباري: {title}", main_keyboard(chat_id, True))
     return True
 
 
@@ -870,7 +870,7 @@ def handle_update(update):
             text = msg.get("text") or ""
 
             if text.startswith("/id"):
-                send(chat_id, f"معرّفك: {user.get('id')}\nاليوزر: @{user.get('username','')}")
+                send(chat_id, f"معرّفك: {user.get('id')}\nاسم المستخدم: @{user.get('username','')}")
                 return
             if text.startswith("/ban") or text.startswith("/unban"):
                 if not owner:
@@ -900,7 +900,7 @@ def handle_update(update):
                     return
                 if pending == "broadcast":
                     n = broadcast(text)
-                    send(chat_id, f"اتبعتت لـ {n} مستخدم.", main_keyboard(chat_id, True))
+                    send(chat_id, f"أُرسلت إلى {n} مستخدمًا.", main_keyboard(chat_id, True))
                     return
 
             if "document" in msg:
@@ -910,9 +910,9 @@ def handle_update(update):
                 return
 
             reply = msg.get("reply_to_message") or {}
-            if reply and text and not text.startswith(("/", "🎙️", "⚡", "📄", "ℹ️", "👨‍💻", "⚙️")):
+            if reply and text and not text.startswith(("/", "الصوت", "السرعة", "إرسال ملف", "عن البوت", "التواصل مع المطور", "لوحة التحكم", "متابعة", "إيقاف")):
                 quoted = (reply.get("text") or reply.get("caption") or "").strip()
-                if quoted and not quoted.startswith(("🎙️", "⚡", "📄", "ℹ️", "👨‍💻", "⚙️")):
+                if quoted and not quoted.startswith(("الصوت", "السرعة", "إرسال ملف", "عن البوت", "التواصل مع المطور", "لوحة التحكم", "متابعة", "إيقاف")):
                     text = quoted
                 elif reply.get("document"):
                     if gate(chat_id, user):
@@ -926,30 +926,30 @@ def handle_update(update):
                 if owner:
                     panel(chat_id)
                 return
-            if text in ("⚙️ لوحة التحكم",):
+            if text in ("لوحة التحكم",):
                 if owner:
                     panel(chat_id)
                 return
-            if text in ("ℹ️ عن البوت", "/about", "/help"):
+            if text in ("عن البوت", "/about", "/help"):
                 send(chat_id, ABOUT, main_keyboard(chat_id, owner), markdown=True)
                 return
-            if text in ("👨‍💻 تواصل مع المطور", "/dev"):
-                send(chat_id, f"👨‍💻 *تواصل مع المطور*\n\n{DEV_NAME}\n{DEV_CONTACT}\n\n"
-                              "لأي اقتراح أو مشكلة في البوت، كلّمني على حسابي فوق.", markdown=True)
+            if text in ("التواصل مع المطور", "/dev"):
+                send(chat_id, f"*التواصل مع المطور*\n\n{DEV_NAME}\n{DEV_CONTACT}\n\n"
+                              "لأي اقتراح أو مشكلة في البوت، تواصل معي على الحساب أعلاه.", markdown=True)
                 return
-            if text.startswith("🎙️"):
-                send(chat_id, "اختار الصوت:", voice_keyboard(chat_id))
+            if text.startswith("الصوت"):
+                send(chat_id, "اختر الصوت:", voice_keyboard(chat_id))
                 return
-            if text.startswith("⚡"):
-                send(chat_id, "اختار سرعة القراءة:", speed_keyboard(chat_id))
+            if text.startswith("السرعة"):
+                send(chat_id, "اختر سرعة القراءة:", speed_keyboard(chat_id))
                 return
-            if text.startswith("📄"):
-                send(chat_id, "ابعتلي الملف نفسه وأنا أقرأه لك: PDF أو docx أو نص.")
+            if text.startswith("إرسال ملف"):
+                send(chat_id, "أرسل الملف نفسه لأقرأه لك: PDF أو docx أو نص.")
                 return
-            if text.startswith("▶️") or text == "/continue":
+            if text.startswith("متابعة") or text == "/continue":
                 resume_job(chat_id)
                 return
-            if text.startswith("⏹️") or text == "/stop":
+            if text.startswith("إيقاف") or text == "/stop":
                 stop_job(chat_id)
                 return
             if text.startswith("/"):
