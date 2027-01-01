@@ -858,11 +858,30 @@ def ask_ai(question):
         except Exception:  # noqa: BLE001
             log(traceback.format_exc())
     try:
+        r = requests.post(
+            "https://text.pollinations.ai/openai",
+            json={"model": "openai", "messages": [
+                {"role": "system", "content": AI_SYSTEM},
+                {"role": "user", "content": question}]},
+            timeout=90,
+        )
+        if r.ok:
+            data = r.json()
+            answer = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+            if answer:
+                log("ai answered via pollinations/openai")
+                return answer
+        else:
+            log(f"pollinations post status {r.status_code}")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+    try:
         r = requests.get("https://text.pollinations.ai/" +
-                         requests.utils.quote(question + "\n\n" + AI_SYSTEM), timeout=90)
+                         requests.utils.quote(question), timeout=90)
         if r.ok and r.text.strip():
-            log("ai answered via pollinations")
+            log("ai answered via pollinations get")
             return r.text.strip()
+        log(f"pollinations get status {r.status_code}")
     except Exception:  # noqa: BLE001
         log(traceback.format_exc())
     return ""
