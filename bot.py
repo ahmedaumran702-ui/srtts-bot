@@ -537,25 +537,48 @@ def synth(text, voice_key, lang, out_wav, speed="1"):
     return out_wav
 
 
+RATE = 24000
+
+
+def _normalize_wav(path):
+    """Force every part to the same sample rate, channels and sample width."""
+    out = path + ".norm.wav"
+    subprocess.run(
+        [FFMPEG, "-y", "-v", "error", "-i", path, "-ar", str(RATE), "-ac", "1",
+         "-c:a", "pcm_s16le", out],
+        check=True,
+    )
+    return out
+
+
 def concat_wavs(paths, out_wav):
     import wave
 
-    params = None
-    frames = []
-    for path in paths:
-        with wave.open(path, "rb") as fh:
-            if params is None:
-                params = fh.getparams()
-            frames.append(fh.readframes(fh.getnframes()))
-    if params is None:
-        raise RuntimeError("لا توجد أجزاء صوتية")
-    with wave.open(out_wav, "wb") as out:
-        out.setparams(params)
-        for block in frames:
-            out.writeframes(block)
-    total = sum(len(b) for b in frames)
-    log(f"concatenated {len(frames)} parts, {total} bytes of PCM")
-    return out_wav
+    normalized = []
+    try:
+        for path in paths:
+            normalized.append(_normalize_wav(path))
+        frames = []
+        for path in normalized:
+            with wave.open(path, "rb") as fh:
+                frames.append((fh.getframerate(), fh.readframes(fh.getnframes())))
+        rates = sorted({r for r, _ in frames})
+        if len(rates) != 1:
+            raise RuntimeError(f"اختلاف في معدل العينات: {rates}")
+        with wave.open(out_wav, "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(rates[0])
+            for _, block in frames:
+                out.writeframes(block)
+        total = sum(len(b) for _, b in frames)
+        log(f"concatenated {len(frames)} parts at {rates[0]}Hz, {total} bytes PCM, "
+            f"{total / (rates[0] * 2):.1f}s")
+        return out_wav
+    finally:
+        for path in normalized:
+            if os.path.exists(path):
+                os.remove(path)
 
 
 def to_mp3(wav_path, mp3_path):
